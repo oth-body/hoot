@@ -98,6 +98,13 @@ func New(dataDir string) (*Cache, error) {
 		_, _ = db.Exec("DELETE FROM " + tbl + " WHERE typeof(expires_at) = 'text'")
 	}
 
+	// relay_stats was never written by any released version — its only writer
+	// was UpdateRelayStats, which nothing ever called — so databases created
+	// before it was removed carry an empty table nothing reads. Drop it.
+	// Best-effort like the cleanup above: an orphan table is harmless, and a
+	// cache must never be the reason startup fails.
+	_, _ = db.Exec("DROP TABLE IF EXISTS relay_stats")
+
 	return cache, nil
 }
 
@@ -333,19 +340,4 @@ func (c *Cache) StartCleanup(interval time.Duration) {
 			}
 		}
 	}()
-}
-
-// Stats returns the number of cached events and profiles
-func (c *Cache) Stats() (events, profiles int64, err error) {
-	err = c.db.QueryRow("SELECT COUNT(*) FROM events").Scan(&events)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	err = c.db.QueryRow("SELECT COUNT(*) FROM profiles").Scan(&profiles)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	return events, profiles, nil
 }

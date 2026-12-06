@@ -1,6 +1,8 @@
 package cache
 
 import (
+	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -68,9 +70,12 @@ func TestExpiredEntriesAreHiddenAndCleaned(t *testing.T) {
 	if err := c.CleanupExpired(); err != nil {
 		t.Fatal(err)
 	}
-	events, _, err := c.Stats()
-	if err != nil || events != 0 {
-		t.Fatalf("events after cleanup = %d, %v", events, err)
+	var events int64
+	if err := c.db.QueryRow("SELECT COUNT(*) FROM events").Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 {
+		t.Fatalf("events after cleanup = %d", events)
 	}
 
 	// A live entry is returned.
@@ -79,5 +84,46 @@ func TestExpiredEntriesAreHiddenAndCleaned(t *testing.T) {
 	}
 	if got, err := c.GetEvent(ev.ID); err != nil || got == nil {
 		t.Fatalf("live event missing: %v", err)
+	}
+}
+
+// Databases created before relay_stats was removed still carry the empty
+// table; New drops it so the schema matches what the code actually uses.
+func TestNewDropsLegacyRelayStatsTable(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "hoot_cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE relay_stats (
+		relay TEXT PRIMARY KEY, success_count INTEGER, failure_count INTEGER, last_used INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "hoot_cache.db")); err != nil {
+		t.Fatalf("fixture database missing: %v", err)
+	}
+
+	c, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer c.Close()
+
+	var n int
+	if err := c.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'relay_stats'`,
+	).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("relay_stats still present after New")
+	}
+
+	// The real tables survive the migration.
+	if err := c.StoreEvent(&nostr.Event{ID: "x", PubKey: "p", Sig: "s", Tags: nostr.Tags{}}, time.Hour); err != nil {
+		t.Fatalf("StoreEvent after migration: %v", err)
 	}
 }
