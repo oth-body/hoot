@@ -68,7 +68,7 @@ func TestExpiredEntriesAreHiddenAndCleaned(t *testing.T) {
 	if err := c.CleanupExpired(); err != nil {
 		t.Fatal(err)
 	}
-	events, _, _, err := c.Stats()
+	events, _, err := c.Stats()
 	if err != nil || events != 0 {
 		t.Fatalf("events after cleanup = %d, %v", events, err)
 	}
