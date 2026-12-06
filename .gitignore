@@ -47,3 +47,7 @@ vendor/
 # copy left in the repo would silently change hoot's relays. Keep the
 # example tracked instead.
 /relays.txt
+
+# Launch-video renders produced by the brag skill (mp4/mp3/jpg). Regenerable,
+# binary, and not referenced by any code or docs.
+/brag-output/

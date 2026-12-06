@@ -5,14 +5,21 @@ import (
 	"fmt"
 	"hoot/internal/relay"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 )
 
 // registerAsHandler registers the app as a handler for specific kinds.
+// Publishes a NIP-89 kind 31990 "handler information" event.
+//
+// Spec shape (https://github.com/nostr-protocol/nips/blob/master/89.md):
+//
+//	["d", <random-id>]
+//	["k", <supported-kind>]          // one per kind
+//	[<platform>, <url>]              // e.g. ["web", "https://…/e/<bech32>"]
 func registerAsHandler(privateKey, publicKey string, kinds []int, platforms map[string]string) error {
-	// Create a kind 31990 event for handler registration (NIP-89)
 	event := nostr.Event{
 		PubKey:    publicKey,
 		CreatedAt: nostr.Timestamp(time.Now().Unix()),
@@ -21,12 +28,13 @@ func registerAsHandler(privateKey, publicKey string, kinds []int, platforms map[
 		Content:   "",
 	}
 
-	// Add tags for supported kinds and platforms
+	// Add tags for supported kinds and platforms. Platform URLs are
+	// [platform, url] tags; the platform name is the tag name, not "p".
 	for _, kind := range kinds {
 		event.Tags = append(event.Tags, nostr.Tag{"k", fmt.Sprintf("%d", kind)})
 	}
 	for platform, url := range platforms {
-		event.Tags = append(event.Tags, nostr.Tag{"p", platform, url})
+		event.Tags = append(event.Tags, nostr.Tag{platform, url})
 	}
 
 	// Sign the event
@@ -37,18 +45,35 @@ func registerAsHandler(privateKey, publicKey string, kinds []int, platforms map[
 	return publishAndReport(getRelayList(), event, "handler registration")
 }
 
-// recommendApp publishes a recommendation for an app for a specific kind.
+// recommendApp publishes a NIP-89 kind 31989 recommendation for an app that
+// handles `kind`.
+//
+// Spec shape:
+//
+//	["d", <supported-kind>]
+//	["a", "31990:<app-pubkey>:<d-identifier>", <relay-hint>, <platform>]
 func recommendApp(privateKey, publicKey, handlerPubKey, handlerDIdentifier string, kind int, relayHint, platform string) error {
-	// Create a kind 1985 event for app recommendation
+	aTag := nostr.Tag{"a", fmt.Sprintf("31990:%s:%s", handlerPubKey, handlerDIdentifier)}
+	if relayHint != "" {
+		aTag = append(aTag, relayHint)
+	}
+	if platform != "" {
+		// A relay hint occupies the second slot when present, so pad it.
+		if relayHint == "" {
+			aTag = append(aTag, "")
+		}
+		aTag = append(aTag, platform)
+	}
+
 	event := nostr.Event{
 		PubKey:    publicKey,
 		CreatedAt: nostr.Timestamp(time.Now().Unix()),
-		Kind:      1985,
+		Kind:      31989,
 		Tags: nostr.Tags{
-			{"a", fmt.Sprintf("%d:%s:%s", kind, handlerPubKey, handlerDIdentifier)},
-			{"p", platform},
+			{"d", fmt.Sprintf("%d", kind)},
+			aTag,
 		},
-		Content: relayHint,
+		Content: "",
 	}
 
 	// Sign the event
@@ -87,12 +112,25 @@ func findHandlers(kind int) ([]struct {
 			Platforms: make(map[string]string),
 		}
 		for _, tag := range ev.Tags {
-			if len(tag) > 1 && tag[0] == "k" {
+			if len(tag) < 2 {
+				continue
+			}
+			switch tag[0] {
+			case "k":
 				if k, err := strconv.Atoi(tag[1]); err == nil {
 					handler.SupportedKinds = append(handler.SupportedKinds, k)
 				}
-			} else if len(tag) > 2 && tag[0] == "p" {
-				handler.Platforms[tag[1]] = tag[2]
+			case "d", "latest", "next", "alt", "client", "p", "e", "a", "t":
+				// Metadata / addressing tags, not platform handlers.
+			default:
+				// Any other named tag is a platform handler: [platform, url].
+				// Require the value to look like a URL so stray tags are skipped.
+				v := tag[1]
+				if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") ||
+					strings.HasPrefix(v, "ws://") || strings.HasPrefix(v, "wss://") ||
+					strings.HasPrefix(v, "/") || strings.Contains(v, "://") {
+					handler.Platforms[tag[0]] = v
+				}
 			}
 		}
 		handlers = append(handlers, handler)
