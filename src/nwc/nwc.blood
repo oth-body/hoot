@@ -101,9 +101,18 @@ pub fn request_event(conn: Connection, method: str, params_json: str, created_at
     } catch {
         _ => fail WalletError.Crypto,
     }
-    let body = "{\"method\":\"${method}\",\"params\":${params_json}}"
+    let params = try {
+        std.json.Value.parse(params_json)?
+    } catch {
+        _ => fail WalletError.Crypto,
+    }
+    let request_obj = std.json.object()
+    request_obj.push("method", std.json.Value.Str { value: method.clone() })
+    request_obj.push("params", params)
+    let body = request_obj.finish().encode()
     let content = try {
-        hoot.nip44.encrypt(key, body, hoot.nip44.random_nonce())?
+        let nonce = hoot.nip44.random_nonce()?
+        hoot.nip44.encrypt(key, body, nonce)?
     } catch {
         _ => fail WalletError.Crypto,
     }
@@ -154,25 +163,67 @@ pub fn response_preimage(conn: Connection, request: hoot.event.Event, responses:
     .None
 }
 
-/// Pays `invoice` through `conn` and returns the payment preimage.
+/// Pays `invoice` through `conn` and returns the payment preimage. Subscribes and publishes on
+/// one connection so a fast wallet response cannot be missed after EOSE.
 pub fn pay_invoice(conn: Connection, invoice: str, timeout_ms: u64, created_at: u64) -> str
     needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
     fails { WalletError } {
-    let request = request_event(conn, "pay_invoice", "{\"invoice\":\"${invoice}\"}", created_at)?
+    let params = std.json.object()
+    params.push("invoice", std.json.Value.Str { value: invoice.clone() })
+    let request = request_event(conn, "pay_invoice", params.finish().encode(), created_at)?
     let client = request.pubkey.clone()
+    let request_id = request.id.clone()
     let filter = hoot.relay.Filter {
         kinds: [RESPONSE_KIND]
         p: [client]
-        e: [request.id.clone()]
+        e: [request_id.clone()]
         limit: Option.Some(5u64)
     }
-    let published = hoot.relay.publish([conn.relay.clone()], request, timeout_ms)
-    let accepted = false
-    for r in published {
-        if r.1 { accepted = true }
+    let r: hoot.relay.Relay = try {
+        hoot.relay.connect(conn.relay.clone())?
+    } catch {
+        _ => fail WalletError.Relay,
     }
-    if !accepted { fail WalletError.Relay }
-    let responses = hoot.relay.query([conn.relay.clone()], [filter], timeout_ms)
+    defer hoot.relay.close(move r)
+    let sub_id = hoot.relay.random_sub_id()
+    try {
+        hoot.relay.send(mut r, hoot.relay.req_json(sub_id, [filter]))?
+        hoot.relay.send(mut r, hoot.relay.event_json(request.clone()))?
+    } catch {
+        _ => fail WalletError.Relay,
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let responses: Vec<hoot.event.Event> = []
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns { break }
+        let remain_ms = ((deadline_ns - now_ns) + 999_999u64) / 1_000_000u64
+        let next: Option<hoot.relay.Message> = try {
+            hoot.relay.next_message(mut r, remain_ms)?
+        } catch {
+            _ => Option.None,
+        }
+        match next {
+            Option.None => break,
+            Option.Some(message) => match message {
+                hoot.relay.Message.Event { event, .. } => {
+                    if event.kind == RESPONSE_KIND && event.pubkey == conn.wallet_pubkey
+                        && hoot.event.tag_value(event, "e") == Option.Some(request_id.clone())
+                        && hoot.sign.verify(event)
+                    {
+                        responses.push(event)
+                        break
+                    }
+                },
+                hoot.relay.Message.Ok { event_id, accepted, .. } => {
+                    if event_id == request_id && !accepted { fail WalletError.Relay }
+                },
+                hoot.relay.Message.Eose { .. } => (),
+                hoot.relay.Message.Closed { .. } => break,
+                _ => (),
+            },
+        }
+    }
     match response_preimage(conn, request, responses) {
         .Some(preimage) => preimage,
         .None => fail WalletError.Wallet,
@@ -296,10 +347,12 @@ pub fn fetch_invoice(endpoint: PayEndpoint, amount_msats: u64, zap_request_json:
 }
 
 /// The amount of a BOLT11 invoice in millisatoshis, read from its human-readable prefix, or
-/// `.None` when the invoice carries no amount.
+/// `.None` when the invoice is malformed, has no amount, cannot be represented in whole
+/// millisatoshis, or overflows.
 pub fn invoice_amount_msats(invoice: str) -> Option<u64> {
     let lower = std.text.ascii_lower_str(invoice)
     if !lower.starts_with("ln") { return .None }
+    if !hoot.nip19.bech32_verify(lower, false) { return .None }
     // The bech32 separator is the last `1` before the data part.
     let hrp_end: u64 = 0
     for i in 0..lower.len() {
@@ -307,10 +360,10 @@ pub fn invoice_amount_msats(invoice: str) -> Option<u64> {
     }
     if hrp_end == 0 { return .None }
     let hrp = lower[2..hrp_end].clone()
-    // Strip the network prefix (bc, tb, bcrt).
+    // Strip the network prefix (bc, tb, tbs, bcrt).
     let body = if hrp.starts_with("bcrt") {
         hrp[4..hrp.len()].clone()
-    } else if hrp.starts_with("bc") || hrp.starts_with("tb") {
+    } else if hrp.starts_with("bc") || hrp.starts_with("tb") || hrp.starts_with("tbs") {
         hrp[2..hrp.len()].clone()
     } else {
         return .None
@@ -318,11 +371,14 @@ pub fn invoice_amount_msats(invoice: str) -> Option<u64> {
     if body.len() == 0 { return .None }
     let digits = ""
     let unit = ""
+    let seen_unit = false
     for i in 0..body.len() {
         let c = body.byte(i)
         if c >= 48u8 && c <= 57u8 {
+            if seen_unit { return .None }
             digits.push(body[i..(i + 1)].clone())
         } else {
+            seen_unit = true
             unit = body[i..body.len()].clone()
             break
         }
@@ -331,11 +387,20 @@ pub fn invoice_amount_msats(invoice: str) -> Option<u64> {
     let amount = std.num.parse_u64(digits) ?? 0u64
     if amount == 0 { return .None }
     // 1 BTC is 100_000_000_000 millisatoshis.
-    if unit == "m" { return .Some(amount * 100_000_000u64) }
-    if unit == "u" { return .Some(amount * 100_000u64) }
-    if unit == "n" { return .Some(amount * 100u64) }
-    if unit == "p" { return .Some(amount / 10u64) }
-    .Some(amount * 100_000_000_000u64)
+    let factor: u64 = 0
+    match unit {
+        "m" => factor = 100_000_000u64,
+        "u" => factor = 100_000u64,
+        "n" => factor = 100u64,
+        "p" => {
+            if amount % 10u64 != 0 { return .None }
+            return .Some(amount / 10u64)
+        },
+        "" => factor = 100_000_000_000u64,
+        _ => return .None,
+    }
+    if amount > 18446744073709551615u64 / factor { return .None }
+    .Some(amount * factor)
 }
 
 /// The unsigned NIP-57 zap request for `amount_msats`.
@@ -369,10 +434,19 @@ pub struct Payment {
 /// none.
 pub fn lightning_address(pubkey: str, relays: Vec<str>) -> str
     needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
-    let filter = hoot.relay.Filter { authors: [pubkey.clone()], kinds: [0], limit: Option.Some(1u64) }
+    let filter = hoot.relay.Filter { authors: [pubkey.clone()], kinds: [0], limit: Option.Some(20u64) }
     let events = hoot.relay.query(relays, [filter], 8_000u64)
-    if events.len() == 0 { return "" }
-    let .Some(profile) = json_value(events[0].content) else { return "" }
+    let newest: Option<hoot.event.Event> = Option.None
+    let newest_at: u64 = 0
+    for ev in events {
+        if ev.kind != 0 || ev.pubkey != pubkey || !hoot.sign.verify(ev) { continue }
+        if newest is .None || ev.created_at > newest_at {
+            newest_at = ev.created_at
+            newest = Option.Some(ev.clone())
+        }
+    }
+    let .Some(profile_event) = newest else { return "" }
+    let .Some(profile) = json_value(profile_event.content) else { return "" }
     json_str(profile, "lud16")
 }
 
@@ -381,11 +455,12 @@ pub fn tip(conn: Connection, lud16: str, amount_sats: u64, created_at: u64, time
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
     fails { WalletError } {
     let endpoint = fetch_pay_endpoint(lnurl_pay_url(lud16))?
+    if amount_sats == 0u64 || amount_sats > 18446744073709551615u64 / 1000u64 { fail WalletError.WrongAmount }
     let msats = amount_sats * 1000u64
     let invoice = fetch_invoice(endpoint, msats, "")?
     match invoice_amount_msats(invoice) {
         .Some(billed) => if billed != msats { fail WalletError.WrongAmount },
-        .None => (),
+        .None => fail WalletError.WrongAmount,
     }
     let preimage = pay_invoice(conn, invoice, timeout_ms, created_at)?
     Payment { invoice: invoice, preimage: preimage, zapped: false }
@@ -399,6 +474,7 @@ pub fn zap(conn: Connection, sk: [u8], recipient_pubkey: str, event_id: str, amo
     let lud16 = lightning_address(recipient_pubkey, relays)
     if lud16.len() == 0 { fail WalletError.NoLightningAddress }
     let endpoint = fetch_pay_endpoint(lnurl_pay_url(lud16))?
+    if amount_sats == 0u64 || amount_sats > 18446744073709551615u64 / 1000u64 { fail WalletError.WrongAmount }
     let msats = amount_sats * 1000u64
     let zapped = endpoint.allows_nostr
     let zap_json = ""
@@ -414,7 +490,7 @@ pub fn zap(conn: Connection, sk: [u8], recipient_pubkey: str, event_id: str, amo
     let invoice = fetch_invoice(endpoint, msats, zap_json)?
     match invoice_amount_msats(invoice) {
         .Some(billed) => if billed != msats { fail WalletError.WrongAmount },
-        .None => (),
+        .None => fail WalletError.WrongAmount,
     }
     let preimage = pay_invoice(conn, invoice, timeout_ms, created_at)?
     if zapped {

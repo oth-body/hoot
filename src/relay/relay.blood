@@ -227,6 +227,46 @@ pub fn filter_json(f: Filter) -> str {
     out
 }
 
+/// True when `values` contains `want`.
+fn list_has(values: Vec<str>, want: str) -> bool {
+    for v in values {
+        if v == want { return true }
+    }
+    false
+}
+
+/// True when `values` contains `want`.
+fn kinds_has(values: Vec<u64>, want: u64) -> bool {
+    for v in values {
+        if v == want { return true }
+    }
+    false
+}
+
+/// True when `ev` has a tag named `name` with a value in `wanted`.
+fn tag_matches(ev: hoot.event.Event, name: str, wanted: Vec<str>) -> bool {
+    for tag in ev.tags {
+        if tag.len() > 1 && tag[0] == name && list_has(wanted, tag[1]) { return true }
+    }
+    false
+}
+
+/// True when `ev` satisfies every constraint in `f` (limit is a server-side count, ignored here).
+pub fn matches(f: Filter, ev: hoot.event.Event) -> bool {
+    if f.ids.len() > 0u64 && !list_has(f.ids, ev.id) { return false }
+    if f.authors.len() > 0u64 && !list_has(f.authors, ev.pubkey) { return false }
+    if f.kinds.len() > 0u64 && !kinds_has(f.kinds, ev.kind) { return false }
+    if f.since is .Some(v) && ev.created_at < v { return false }
+    if f.until is .Some(v) && ev.created_at > v { return false }
+    if f.e.len() > 0u64 && !tag_matches(ev, "e", f.e) { return false }
+    if f.p.len() > 0u64 && !tag_matches(ev, "p", f.p) { return false }
+    if f.t.len() > 0u64 && !tag_matches(ev, "t", f.t) { return false }
+    for entry in f.tag_filters {
+        if entry.1.len() > 0u64 && !tag_matches(ev, entry.0, entry.1) { return false }
+    }
+    true
+}
+
 /// The `["REQ","<sub>",{filter},...]` subscription request for `filters`.
 pub fn req_json(sub_id: str, filters: Vec<Filter>) -> str {
     let out = "[\"REQ\","
@@ -263,6 +303,15 @@ pub fn random_sub_id() -> str needs { std.sys.Random } {
     std.enc.hex_str(raw)
 }
 
+/// True when `url` is a plaintext WebSocket URL pointing at this machine. Local relays are
+/// allowed to use `ws://` and loopback addresses; every other relay must use `wss://` and a
+/// public address.
+fn is_loopback_ws(url: str) -> bool {
+    url.starts_with("ws://127.0.0.1:") || url == "ws://127.0.0.1"
+        || url.starts_with("ws://localhost:") || url == "ws://localhost"
+        || url.starts_with("ws://[::1]:") || url == "ws://[::1]"
+}
+
 /// Opens a live connection to `url` (`ws://` or `wss://`), rejecting anything else.
 pub fn connect(url: str) -> Relay
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
@@ -270,9 +319,10 @@ pub fn connect(url: str) -> Relay
     if !(url.starts_with("ws://") || url.starts_with("wss://")) {
         fail RelayError.BadUrl { url: url.clone() }
     }
+    let local = is_loopback_ws(url.clone())
     let cfg: http.WsDialConfig = http.WsDialConfig {
-        allow_insecure: true,
-        allow_private_ips: true,
+        allow_insecure: local,
+        allow_private_ips: local,
         connect_timeout_ms: RELAY_IO_TIMEOUT_MS,
     }
     let conn: http.WsConn = try {
@@ -301,6 +351,7 @@ pub fn next_message(mut r: Relay, timeout_ms: u64) -> Option<Message>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { RelayError } {
     let dl: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let skipped: u64 = 0
     loop {
         let ev: Option<http.WsEvent> = try {
             r.conn.next_event(dl)?
@@ -310,7 +361,20 @@ pub fn next_message(mut r: Relay, timeout_ms: u64) -> Option<Message>
         }
         match ev {
             Option.None => return Option.None,
-            Option.Some(http.WsEvent.Message(http.WsMessage.Text(txt))) => return Option.Some(parse_message(txt)?),
+            Option.Some(http.WsEvent.Message(http.WsMessage.Text(txt))) => {
+                let parsed: Option<Message> = try {
+                    Option.Some(parse_message(txt)?)
+                } catch {
+                    _ => Option.None,
+                }
+                match parsed {
+                    Option.Some(message) => return Option.Some(message),
+                    Option.None => {
+                        skipped += 1
+                        if skipped >= 64u64 { return Option.None }
+                    },
+                }
+            },
             Option.Some(http.WsEvent.Closed(_)) => return Option.None,
             _ => (),
         }
@@ -328,12 +392,14 @@ priv struct QueryJob {
     url: str,
     req: str,
     timeout_ms: u64,
+    filters: Vec<Filter>,
 }
 
 priv struct PublishJob {
     url: str,
     payload: str,
     timeout_ms: u64,
+    event_id: str,
 }
 
 priv fn query_one(job: QueryJob) -> Vec<hoot.event.Event>
@@ -344,11 +410,23 @@ priv fn query_one(job: QueryJob) -> Vec<hoot.event.Event>
         send(mut r, job.req)?
         let out: Vec<hoot.event.Event> = []
         loop {
-            match next_message(mut r, job.timeout_ms)? {
+            let next: Option<Message> = try {
+                next_message(mut r, job.timeout_ms)?
+            } catch {
+                _ => Option.None,
+            }
+            match next {
                 Option.None => break,
                 Option.Some(message) => match message {
-                    Message.Event { event, .. } => out.push(event),
+                    Message.Event { event, .. } => {
+                        let matched = false
+                        for i in 0..job.filters.len() {
+                            if matches(job.filters[i], event) { matched = true }
+                        }
+                        if matched && hoot.sign.verify(event) { out.push(event) }
+                    },
                     Message.Eose { .. } => break,
+                    Message.Closed { .. } => break,
                     _ => (),
                 },
             }
@@ -367,9 +445,17 @@ priv fn publish_one(job: PublishJob) -> (str, bool, str)
         defer close(move r)
         send(mut r, job.payload)?
         loop {
-            match next_message(mut r, job.timeout_ms)? {
+            let next: Option<Message> = try {
+                next_message(mut r, job.timeout_ms)?
+            } catch {
+                _ => Option.None,
+            }
+            match next {
                 Option.None => break,
-                Option.Some(Message.Ok { accepted, message, .. }) => return (url, accepted, message),
+                Option.Some(Message.Ok { event_id, accepted, message }) => {
+                    if event_id == job.event_id { return (url, accepted, message) }
+                },
+                Option.Some(Message.Closed { .. }) => break,
                 Option.Some(_) => (),
             }
         }
@@ -390,10 +476,10 @@ priv fn publish_one(job: PublishJob) -> (str, bool, str)
 pub fn query(relays: Vec<str>, filters: Vec<Filter>, timeout_ms: u64) -> Vec<hoot.event.Event>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let sub_id: str = random_sub_id()
-    let req: str = req_json(sub_id, filters)
+    let req: str = req_json(sub_id, filters.clone())
     let jobs: Vec<QueryJob> = []
     for url in relays {
-        jobs.push(QueryJob { url: url.clone(), req: req.clone(), timeout_ms })
+        jobs.push(QueryJob { url: url.clone(), req: req.clone(), timeout_ms, filters: filters.clone() })
     }
     let batches: Vec<Vec<hoot.event.Event>> = std.tasks.par_map(jobs.view_of(), { job => query_one(job) })
     let out: Vec<hoot.event.Event> = []
@@ -413,10 +499,11 @@ pub fn query(relays: Vec<str>, filters: Vec<Filter>, timeout_ms: u64) -> Vec<hoo
 /// `(url, false, "connect failed: ...")`.
 pub fn publish(relays: Vec<str>, event: hoot.event.Event, timeout_ms: u64) -> Vec<(str, bool, str)>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let event_id: str = event.id.clone()
     let payload: str = event_json(event)
     let jobs: Vec<PublishJob> = []
     for url in relays {
-        jobs.push(PublishJob { url: url.clone(), payload: payload.clone(), timeout_ms })
+        jobs.push(PublishJob { url: url.clone(), payload: payload.clone(), timeout_ms, event_id: event_id.clone() })
     }
     std.tasks.par_map(jobs.view_of(), { job => publish_one(job) })
 }

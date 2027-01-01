@@ -103,6 +103,49 @@ pub fn newest_first(events: Vec<hoot.event.Event>) -> Vec<hoot.event.Event> {
     out
 }
 
+/// The newest verified event of `kind` by `author`, preferring a later `created_at`.
+pub fn newest_kind_event(events: Vec<hoot.event.Event>, kind: u64, author: str) -> Option<hoot.event.Event> {
+    let newest: Option<hoot.event.Event> = Option.None
+    let newest_at: u64 = 0
+    for ev in events {
+        if ev.kind != kind || ev.pubkey != author || !hoot.sign.verify(ev) { continue }
+        if newest is .None || ev.created_at > newest_at {
+            newest_at = ev.created_at
+            newest = Option.Some(ev.clone())
+        }
+    }
+    newest
+}
+
+/// The inbox relays (`kind 10050` `relay` tags) of `pk`, queried from `relays`, or an empty list
+/// when no relay list exists.
+pub fn inbox_relays(pk: str, relays: Vec<str>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots,
+            http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let events = hoot.relay.query(relays, [hoot.relay.Filter {
+        kinds: [10050u64]
+        authors: [pk.clone()]
+        limit: Option.Some(10u64)
+    }], 8_000u64)
+    hoot.nip17.inbox_relay_urls(events, pk)
+}
+
+/// `base` together with `pk`'s inbox relays, de-duplicated in order.
+pub fn dm_query_relays(pk: str, base: Vec<str>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots,
+            http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let extra = inbox_relays(pk, base.clone())
+    let out: Vec<str> = []
+    let seen = std.Set.new<str>()
+    for r in base {
+        if seen.insert(r.clone()) { out.push(r.clone()) }
+    }
+    for r in extra {
+        if seen.insert(r.clone()) { out.push(r.clone()) }
+    }
+    out
+}
+
 /// The one `-set key=value` item, or `.None` when it is not `key=value` with a lowercase key.
 pub fn parse_set(item: str) -> Option<(str, str)> {
     let eq = item.find("=") ?? 0u64
@@ -155,11 +198,13 @@ pub fn publish_and_report(ev: hoot.event.Event, relays: Vec<str>, what: str) -> 
     let results = hoot.relay.publish(relays, ev, QUERY_TIMEOUT_MS)
     let accepted = false
     for r in results {
+        let url = terminal.sanitize(r.0)
         if r.1 {
             accepted = true
-            hoot.prompt.out("${what}: accepted by ${r.0}\n")
+            hoot.prompt.out("${what}: accepted by ${url}\n")
         } else {
-            hoot.prompt.out("${what}: rejected by ${r.0}: ${r.2}\n")
+            let detail = terminal.sanitize(r.2)
+            hoot.prompt.out("${what}: rejected by ${url}: ${detail}\n")
         }
     }
     accepted
@@ -168,6 +213,7 @@ pub fn publish_and_report(ev: hoot.event.Event, relays: Vec<str>, what: str) -> 
 /// Prints the events of a feed, newest first.
 pub fn print_events(events: Vec<hoot.event.Event>) needs { std.sys.Stdio } {
     for ev in newest_first(events) {
-        hoot.prompt.out("${short_key(ev.pubkey)} (${ev.created_at}): ${ev.content}\n\n")
+        let line = "${short_key(ev.pubkey)} (${ev.created_at}): ${ev.content}"
+        hoot.prompt.out("${terminal.sanitize(line)}\n\n")
     }
 }

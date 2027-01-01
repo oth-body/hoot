@@ -172,6 +172,32 @@ pub fn bech32_decode(s: str, bech32m: bool) -> (str, Vec<u8>) fails { Nip19Error
     (hrp, data)
 }
 
+/// True when `s` is a structurally valid bech32 (or bech32m) string with a matching checksum.
+/// Unlike `bech32_decode`, the payload need not convert cleanly to whole bytes; this is for
+/// protocols such as BOLT11 whose 5-bit data is not byte-aligned.
+pub fn bech32_verify(s: str, bech32m: bool) -> bool {
+    let has_lower = false
+    let has_upper = false
+    for ch in s.chars() {
+        let u: u32 = ch
+        if u < 33 || u > 126 { return false }
+        if u >= 97 && u <= 122 { has_lower = true }
+        if u >= 65 && u <= 90 { has_upper = true }
+    }
+    if has_lower && has_upper { return false }
+    let lowered = std.text.ascii_lower_str(s)
+    let .Some(pos) = last_sep(lowered) else { return false }
+    if pos < 1 || lowered.len() - pos - 1 < 6 { return false }
+    let hrp = lowered[..pos].clone()
+    let values = hrp_expand(hrp)
+    for i in (pos + 1)..lowered.len() {
+        let .Some(v) = charset_index(lowered.byte(i)) else { return false }
+        values.push(v)
+    }
+    let expected = if bech32m { BECH32M_CONST } else { 1 }
+    polymod(values) == expected
+}
+
 /// Decode 64 hex chars (either case) into 32 bytes, or `.None` for any other input.
 fn decode_hex32(s: str) -> Option<Vec<u8>> {
     if s.len() != 64 { return .None }
@@ -252,7 +278,25 @@ pub fn note_decode(s: str) -> str fails { Nip19Error } {
     std.enc.hex_str(data)
 }
 
-/// Encode an event id, optional relays, and optional author as `nevent1…` (bech32m).
+/// Decode `s` with the bech32 checksum NIP-19 specifies, falling back to bech32m so identifiers
+/// written by clients that use BIP-350 still read.
+priv fn decode_either(s: str) -> (str, Vec<u8>) fails { Nip19Error } {
+    let strict: (str, Vec<u8>) = try {
+        bech32_decode(s, false)?
+    } catch {
+        _ => ("", []),
+    }
+    if strict.0.len() > 0 { return strict }
+    let loose: (str, Vec<u8>) = try {
+        bech32_decode(s, true)?
+    } catch {
+        _ => ("", []),
+    }
+    if loose.0.len() > 0 { return loose }
+    fail Nip19Error.BadChecksum
+}
+
+/// Encode an event id, optional relays, and optional author as `nevent1…` (bech32).
 pub fn nevent_encode(id_hex: str, relays: Vec<str>, author_hex: str) -> str {
     let .Some(idbytes) = decode_hex32(id_hex) else { return "" }
     let tlv: Vec<u8> = []
@@ -262,12 +306,12 @@ pub fn nevent_encode(id_hex: str, relays: Vec<str>, author_hex: str) -> str {
         let .Some(authorbytes) = decode_hex32(author_hex) else { return "" }
         tlv_push(mut tlv, 2, authorbytes)
     }
-    bech32_encode("nevent", tlv, true)
+    bech32_encode("nevent", tlv, false)
 }
 
 /// Decode `nevent1…` into `(id hex, relays, author hex)`. Unknown TLV types are ignored.
 pub fn nevent_decode(s: str) -> (str, Vec<str>, str) fails { Nip19Error } {
-    let (hrp, data) = bech32_decode(s, true)?
+    let (hrp, data) = decode_either(s)?
     if hrp != "nevent" { fail .BadPrefix }
     let id = ""
     let author = ""
@@ -284,18 +328,18 @@ pub fn nevent_decode(s: str) -> (str, Vec<str>, str) fails { Nip19Error } {
     (id, relays, author)
 }
 
-/// Encode a public key and optional relays as `nprofile1…` (bech32m).
+/// Encode a public key and optional relays as `nprofile1…` (bech32).
 pub fn nprofile_encode(pk_hex: str, relays: Vec<str>) -> str {
     let .Some(pkbytes) = decode_hex32(pk_hex) else { return "" }
     let tlv: Vec<u8> = []
     tlv_push(mut tlv, 0, pkbytes)
     for r in relays { tlv_push(mut tlv, 1, std.bytes.of_str(r)) }
-    bech32_encode("nprofile", tlv, true)
+    bech32_encode("nprofile", tlv, false)
 }
 
 /// Decode `nprofile1…` into `(pubkey hex, relays)`. Unknown TLV types are ignored.
 pub fn nprofile_decode(s: str) -> (str, Vec<str>) fails { Nip19Error } {
-    let (hrp, data) = bech32_decode(s, true)?
+    let (hrp, data) = decode_either(s)?
     if hrp != "nprofile" { fail .BadPrefix }
     let pubkey = ""
     let relays: Vec<str> = []
@@ -310,7 +354,7 @@ pub fn nprofile_decode(s: str) -> (str, Vec<str>) fails { Nip19Error } {
     (pubkey, relays)
 }
 
-/// Encode an addressable-event coordinate as `naddr1…` (bech32m).
+/// Encode an addressable-event coordinate as `naddr1…` (bech32).
 pub fn naddr_encode(identifier: str, pubkey_hex: str, kind: u64, relays: Vec<str>) -> str {
     let .Some(pkbytes) = decode_hex32(pubkey_hex) else { return "" }
     let tlv: Vec<u8> = []
@@ -323,12 +367,12 @@ pub fn naddr_encode(identifier: str, pubkey_hex: str, kind: u64, relays: Vec<str
     kind_bytes.push(((kind >> 8) & 255).to_u8())
     kind_bytes.push((kind & 255).to_u8())
     tlv_push(mut tlv, 3, kind_bytes)
-    bech32_encode("naddr", tlv, true)
+    bech32_encode("naddr", tlv, false)
 }
 
 /// Decode `naddr1…` into `(identifier, pubkey hex, kind, relays)`. Unknown TLV types are ignored.
 pub fn naddr_decode(s: str) -> (str, str, u64, Vec<str>) fails { Nip19Error } {
-    let (hrp, data) = bech32_decode(s, true)?
+    let (hrp, data) = decode_either(s)?
     if hrp != "naddr" { fail .BadPrefix }
     let identifier = ""
     let id_seen = false

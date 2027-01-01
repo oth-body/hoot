@@ -39,9 +39,9 @@ pub fn load_current(mut s: State)
             s.status = "Loading feed…"
             let authors: Vec<str> = []
             if s.following && s.pubkey.len() == 64 {
-                let contacts = hoot.relay.query(relays, [hoot.relay.Filter { authors: [s.pubkey.clone()], kinds: [3], limit: Option.Some(1u64) }], LOAD_TIMEOUT_MS)
-                if contacts.len() > 0 {
-                    for tag in contacts[0].tags {
+                let contacts = hoot.relay.query(relays.clone(), [hoot.relay.Filter { authors: [s.pubkey.clone()], kinds: [3], limit: Option.Some(10u64) }], LOAD_TIMEOUT_MS)
+                if hoot.commands.newest_kind_event(contacts, 3u64, s.pubkey.clone()) is .Some(contact_ev) {
+                    for tag in contact_ev.tags {
                         if tag.len() > 1 && tag[0] == "p" && authors.len() < 500 {
                             authors.push(tag[1].clone())
                         }
@@ -59,7 +59,8 @@ pub fn load_current(mut s: State)
             s.status = "Loading messages…"
             let msgs: Vec<hoot.nip17.DirectMessage> = []
             if s.secret is .Some(sk) && s.pubkey.len() == 64 {
-                let wraps = hoot.relay.query(relays, [hoot.nip17.inbox_filter(s.pubkey, 50u64)], LOAD_TIMEOUT_MS)
+                let query_relays = hoot.commands.dm_query_relays(s.pubkey.clone(), relays)
+                let wraps = hoot.relay.query(query_relays, [hoot.nip17.inbox_filter(s.pubkey, 50u64)], LOAD_TIMEOUT_MS)
                 for w in wraps {
                     if hoot.nip17.unwrap(sk, w) is .Some(m) { msgs.push(m) }
                 }
@@ -143,6 +144,10 @@ pub fn run() -> u8
         } },
         { mut s, ev, rx => {
             let action = on_event(mut s, ev, rx)
+            if s.publish_requested {
+                s.publish_requested = false
+                publish_composed(mut s)
+            }
             if s.reload {
                 s.reload = false
                 load_current(mut s)

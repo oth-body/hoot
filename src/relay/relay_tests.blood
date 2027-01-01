@@ -1,16 +1,15 @@
 namespace hoot.relay
 
-/// An `["EVENT",sub,event]` frame for a made-up event.
-priv fn event_frame(sub: str, id: str, content: str) -> str {
-    let ev = hoot.event.Event {
-        id: id.clone()
-        pubkey: "aa"
-        created_at: 1
-        kind: 1
-        tags: []
-        content: content.clone()
-        sig: "bb"
-    }
+/// A real signed kind-1 note with `content`.
+priv fn signed_note(content: str) -> hoot.event.Event fails { hoot.sign.SignError } {
+    let sk: [u8; 32] = [0u8; 32]
+    sk[31] = 1u8
+    let ev = hoot.event.Event { created_at: 1, kind: 1, content: content.clone() }
+    hoot.sign.sign(ev, sk)?
+}
+
+/// An `["EVENT",sub,event]` frame for `ev`.
+priv fn event_frame(sub: str, ev: hoot.event.Event) -> str {
     let out = "[\"EVENT\",\""
     out.push(sub)
     out.push("\",")
@@ -173,10 +172,15 @@ test "query collects events from a loopback relay and de-duplicates by id" {
             let (listener, port) = loopback_listener()?
             defer std.sys.Net.close_quiet(move listener)
             let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+            let ev1 = signed_note("one")?
+            let ev2 = signed_note("two")?
+            let forged = hoot.event.Event { id: "aa", pubkey: "bb", created_at: 1, kind: 1, content: "forged", sig: "cc" }
             let reply: Vec<str> = [
-                event_frame("s", "aa", "one"),
-                event_frame("s", "bb", "two"),
-                event_frame("s", "aa", "one"),
+                event_frame("s", ev1.clone()),
+                event_frame("s", ev2.clone()),
+                "{not json",
+                event_frame("s", forged),
+                event_frame("s", ev1.clone()),
                 "[\"EOSE\",\"s\"]",
             ]
             let url = "ws://127.0.0.1:${port}"
@@ -191,9 +195,10 @@ test "query collects events from a loopback relay and de-duplicates by id" {
             }
             assert served == ""
             assert events.len() == 2
-            assert events[0].id == "aa"
+            assert events[0].id == ev1.id
             assert events[0].content == "one"
-            assert events[1].id == "bb"
+            assert events[1].id == ev2.id
+            assert events[1].content == "two"
         }
     }
 }

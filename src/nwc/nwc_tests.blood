@@ -55,14 +55,19 @@ test "the wallet request is a signed kind 23194 addressed to the wallet" {
 }
 
 test "the invoice amount is read from the human-readable prefix" {
-    assert invoice_amount_msats("lnbc10u1p5") == Option.Some(1_000_000u64)
-    assert invoice_amount_msats("lnbc1m1p5") == Option.Some(100_000_000u64)
-    assert invoice_amount_msats("lnbc1n1p5") == Option.Some(100u64)
-    assert invoice_amount_msats("lnbc2500u1p5") == Option.Some(250_000_000u64)
-    assert invoice_amount_msats("lnbc21p5") == Option.Some(200_000_000_000u64)
-    assert invoice_amount_msats("lnbcrt10u1p5") == Option.Some(1_000_000u64)
+    assert invoice_amount_msats("lnbc10u1qqqqqqqqqqqqqqqqr0mtpl") == Option.Some(1_000_000u64)
+    assert invoice_amount_msats("lnbc1m1qqqqqqqqqqqqqqqqkuznrk") == Option.Some(100_000_000u64)
+    assert invoice_amount_msats("lnbc1n1qqqqqqqqqqqqqqqqdksy6k") == Option.Some(100u64)
+    assert invoice_amount_msats("lnbc2500u1qqqqqqqqqqqqqqqq222330") == Option.Some(250_000_000u64)
+    assert invoice_amount_msats("lnbc2000p1qqqqqqqqqqqqqqqqj9d5tf") == Option.Some(200u64)
+    assert invoice_amount_msats("lnbcrt10u1qqqqqqqqqqqqqqqqhxffpt") == Option.Some(1_000_000u64)
     assert invoice_amount_msats("not-an-invoice") is Option.None
     assert invoice_amount_msats("lnbc1p5") is Option.None
+    // Unknown units, tampered checksums and zero amounts are rejected.
+    assert invoice_amount_msats("lnbc21p1qqqqqqqqqqqqqqqqf73twg") is Option.None
+    assert invoice_amount_msats("lnbc21x1qqqqqqqqqqqqqqqqn86crg") is Option.None
+    assert invoice_amount_msats("lnbc10u1qqqqqqqqqqqqqqqqr0mtpm") is Option.None
+    assert invoice_amount_msats("lnbc1qqqqqqqqqqqqqqqqznsd8v") is Option.None
 }
 
 test "the LNURL-pay URL is built from a Lightning address" {

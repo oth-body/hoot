@@ -116,13 +116,13 @@ priv fn chacha(key: [u8; 32], nonce: [u8; 12], data: [u8]) -> std.bytes.Bytes fa
     out
 }
 
-/// A random 32-byte NIP-44 nonce.
-pub fn random_nonce() -> [u8; 32] needs { std.sys.Random } {
+/// A random 32-byte NIP-44 nonce, failing when the system random source is unavailable.
+pub fn random_nonce() -> [u8; 32] needs { std.sys.Random } fails { Nip44Error } {
     let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
-        std.os.Errno { .. } => [],
+        std.os.Errno { .. } => fail Nip44Error.BadKey,
     }
+    if raw.len() != 32 { fail Nip44Error.BadKey }
     let out: [u8; 32] = [0u8; 32]
-    if raw.len() != 32 { return out }
     for i in 0..32 { out[i] = raw[i] }
     out
 }
@@ -155,8 +155,8 @@ pub fn decrypt(conversation_key: [u8; 32], payload: str) -> str fails { Nip44Err
     for i in 0..32 { nonce[i] = raw[1 + i] }
     let body_len = raw.len() - 32
     let ct_len = body_len - 33
-    // The smallest padded block is 34 bytes and the largest is 65535 + 2.
-    if ct_len < 34 || ct_len > 65537 { fail Nip44Error.BadPayload }
+    // The smallest padded block is 34 bytes and the largest is calc_padded_len(65535) + 2.
+    if ct_len < 34 || ct_len > 65538 { fail Nip44Error.BadPayload }
     let ciphertext = raw.slice(33, body_len)
     let (chacha_key, chacha_nonce, hmac_key) = message_keys(conversation_key, nonce)?
     let expected = mac(hmac_key, nonce, ciphertext.view_of())

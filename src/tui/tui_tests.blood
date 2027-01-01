@@ -121,3 +121,21 @@ test "the home screen shortcuts open screens" {
     let _ = on_event(mut state, dms, [])
     assert state.screen == .Dms
 }
+
+test "Ctrl+C quits from any screen" {
+    let state = State { screen: .Post }
+    let ctrl_c = terminal.Event.Key { code: 99u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, ctrl_c, []) == .Quit
+
+    let ctrl_c_raw = terminal.Event.Key { code: 3u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, ctrl_c_raw, []) == .Quit
+}
+
+test "Ctrl+D asks the post screen to publish" {
+    let state = State { screen: .Post }
+    let ctrl_d = terminal.Event.Key { code: 100u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    let action = on_event(mut state, ctrl_d, [])
+    assert state.publish_requested == true
+    assert action == .Redraw
+    assert state.screen == .Post
+}

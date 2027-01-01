@@ -30,6 +30,9 @@ pub fn run(args: hoot.cli.Args) -> u8
     if args.tip is .Some(_) && args.zap is .Some(_) {
         return fail_with("Cannot use -tip and -zap together")
     }
+    if args.tip is .Some(amount) && amount == 0u64 {
+        return fail_with("Tip failed: amount must be a positive number of sats")
+    }
     if args.zap is .Some(amount) && amount == 0u64 {
         return fail_with("Zap failed: amount must be a positive number of sats")
     }
@@ -171,12 +174,12 @@ priv fn list_posts(pk: str, relays: Vec<str>) -> u8
 /// `-p`: the kind 0 profile of `pk`.
 priv fn show_profile(pk: str, relays: Vec<str>) -> u8
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
-    let filter = hoot.relay.Filter { authors: [pk.clone()], kinds: [0], limit: Option.Some(1u64) }
+    let filter = hoot.relay.Filter { authors: [pk.clone()], kinds: [0], limit: Option.Some(20u64) }
     let events = hoot.relay.query(relays, [filter], QUERY_TIMEOUT_MS)
-    if events.len() == 0 { return fail_with("No profile found.") }
-    let content = events[0].content
+    let .Some(profile) = newest_kind_event(events, 0u64, pk) else { return fail_with("No profile found.") }
+    let content = profile.content
     let pretty = try { std.json.format_pretty(content)? } catch { _ => content.clone() }
-    hoot.prompt.out("${pretty}\n")
+    hoot.prompt.out("${terminal.sanitize(pretty)}\n")
     0
 }
 
@@ -198,9 +201,12 @@ priv fn set_profile(items: Vec<str>, sk: [u8], pk: str, relays: Vec<str>) -> u8
             .None => return fail_with("-set ${item}: use key=value with a lowercase key, e.g. -set name=Alice (an empty value removes the field)"),
         }
     }
-    let filter = hoot.relay.Filter { authors: [pk.clone()], kinds: [0], limit: Option.Some(1u64) }
+    let filter = hoot.relay.Filter { authors: [pk.clone()], kinds: [0], limit: Option.Some(20u64) }
     let events = hoot.relay.query(relays, [filter], QUERY_TIMEOUT_MS)
-    let current = if events.len() > 0 { events[0].content } else { "{}" }
+    let current = match newest_kind_event(events, 0u64, pk.clone()) {
+        .Some(ev) => ev.content.clone(),
+        .None => "{}",
+    }
     let content = merge_profile(current, sets)
     let ev = hoot.event.Event { created_at: now_secs(), kind: 0, content: content }
     let .Some(sig) = signed(ev, sk) else { return fail_with("Failed to sign the profile.") }
@@ -210,7 +216,8 @@ priv fn set_profile(items: Vec<str>, sk: [u8], pk: str, relays: Vec<str>) -> u8
 /// `-dms`: the private messages addressed to this key.
 priv fn show_dms(sk: [u8], pk: str, relays: Vec<str>) -> u8
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
-    let wraps = hoot.relay.query(relays, [hoot.nip17.inbox_filter(pk, 50u64)], QUERY_TIMEOUT_MS)
+    let query_relays = dm_query_relays(pk.clone(), relays)
+    let wraps = hoot.relay.query(query_relays, [hoot.nip17.inbox_filter(pk, 50u64)], QUERY_TIMEOUT_MS)
     let msgs: Vec<hoot.nip17.DirectMessage> = []
     for w in wraps {
         if hoot.nip17.unwrap(sk, w) is .Some(m) { msgs.push(m) }
@@ -233,30 +240,69 @@ priv fn show_dms(sk: [u8], pk: str, relays: Vec<str>) -> u8
         i += 1
     }
     for m in msgs {
-        hoot.prompt.out("${short_key(m.sender)} (${m.created_at}): ${m.content}\n\n")
+        let line = "${short_key(m.sender)} (${m.created_at}): ${m.content}"
+        hoot.prompt.out("${terminal.sanitize(line)}\n\n")
     }
     0
 }
 
-/// `-dm <npub> -m "text"`: send a gift-wrapped private message.
-priv fn send_dm(to: str, text: str, sk: [u8], relays: Vec<str>) -> u8
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
-    let recipient = resolve_pubkey(to)
-    if recipient.len() != 64 { return fail_with("Invalid -dm recipient: expected an npub or a 64-character hex pubkey") }
-    let now = now_secs()
+/// `now` minus a random offset of at most `WRAP_JITTER_SECS`, or `now` when the clock is too low
+/// or randomness is unavailable.
+priv fn jittered_time(now: u64) -> u64 needs { std.sys.Random } {
     let jitter = (std.sys.Random.bytes(4u64) catch { std.os.Errno { .. } => [] })
     let offset: u64 = 0
     if jitter.len() == 4 {
         offset = ((jitter[0].to_u64() << 24) | (jitter[1].to_u64() << 16) | (jitter[2].to_u64() << 8) | jitter[3].to_u64()) % hoot.nip17.WRAP_JITTER_SECS
     }
-    let wrap_created = if now > offset { now - offset } else { now }
+    if now > offset { now - offset } else { now }
+}
+
+/// `-dm <npub> -m "text"`: send a gift-wrapped private message to the recipient's inbox relays
+/// and a best-effort copy to our own so it shows as sent.
+priv fn send_dm(to: str, text: str, sk: [u8], relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let recipient = resolve_pubkey(to)
+    if recipient.len() != 64 { return fail_with("Invalid -dm recipient: expected an npub or a 64-character hex pubkey") }
+    let me = match try {
+        hoot.sign.pubkey_hex(sk)?
+    } {
+        .Ok(hex) => hex,
+        .Err(_) => return fail_with("The stored key is not a valid Nostr secret key."),
+    }
+    let now = now_secs()
+    let ephemeral = match try {
+        hoot.nip17.random_key()?
+    } {
+        .Ok(key) => key,
+        .Err(_) => return fail_with("Could not build the private message."),
+    }
     let wrapped = try {
-        hoot.nip17.wrap(sk, recipient, text, now, hoot.nip17.random_key(), wrap_created)?
+        hoot.nip17.wrap(sk, recipient.clone(), text.clone(), now, ephemeral, jittered_time(now))?
     } catch {
         hoot.nip17.DmError.BadText => return fail_with("The message must be 1 to 65535 bytes."),
         _ => return fail_with("Could not build the private message."),
     }
-    if publish_and_report(wrapped, relays, "DM") { 0 } else { fail_with("Sending DM failed: no relay accepted it.") }
+    let inbox = inbox_relays(recipient, relays.clone())
+    let to_relays = if inbox.len() > 0 { inbox } else { relays.clone() }
+    if !publish_and_report(wrapped, to_relays, "DM") {
+        return fail_with("Sending DM failed: no relay accepted it.")
+    }
+    // Best-effort copy addressed to ourselves so the sent message appears in our history.
+    let copy_ephemeral = match try {
+        hoot.nip17.random_key()?
+    } {
+        .Ok(key) => key,
+        .Err(_) => return 0,
+    }
+    let copy = match try {
+        hoot.nip17.wrap(sk, me.clone(), text.clone(), now, copy_ephemeral, jittered_time(now))?
+    } {
+        .Ok(ev) => ev,
+        .Err(_) => return 0,
+    }
+    let ours = dm_query_relays(me, relays)
+    let _ = hoot.relay.publish(ours, copy, QUERY_TIMEOUT_MS)
+    0
 }
 
 /// `-replies <id>`: replies (kind 1) and reactions (kind 7) to an event.
@@ -313,7 +359,7 @@ priv fn find_handlers(kind: u64, relays: Vec<str>) -> u8
     }
     hoot.prompt.out("Found ${handlers.len()} handlers for kind ${kind}:\n")
     for h in handlers {
-        hoot.prompt.out("PubKey: ${h.pubkey}\n")
+        hoot.prompt.out("PubKey: ${terminal.sanitize(h.pubkey)}\n")
         let kinds = ""
         for k in h.supported_kinds {
             std.text.push_u64(mut kinds, k)
@@ -321,7 +367,7 @@ priv fn find_handlers(kind: u64, relays: Vec<str>) -> u8
         }
         hoot.prompt.out("  Supported kinds: ${kinds}\n")
         for p in h.platforms {
-            hoot.prompt.out("  - ${p.0}: ${p.1}\n")
+            hoot.prompt.out("  - ${terminal.sanitize(p.0)}: ${terminal.sanitize(p.1)}\n")
         }
         hoot.prompt.out("\n")
     }
@@ -373,8 +419,8 @@ priv fn send_tip(args: hoot.cli.Args, amount: u64) -> u8
             return fail_with("Tip failed: ${message}")
         },
     }
-    hoot.prompt.out("Paid ${amount} sats to ${lud16}\n")
-    if payment.preimage.len() > 0 { hoot.prompt.out("Preimage: ${payment.preimage}\n") }
+    hoot.prompt.out("Paid ${amount} sats to ${terminal.sanitize(lud16)}\n")
+    if payment.preimage.len() > 0 { hoot.prompt.out("Preimage: ${terminal.sanitize(payment.preimage)}\n") }
     0
 }
 
@@ -402,6 +448,6 @@ priv fn send_zap(args: hoot.cli.Args, amount: u64, sk: [u8], relays: Vec<str>) -
     }
     hoot.prompt.out("Zapped ${amount} sats to ${short_key(recipient)}\n")
     if !payment.zapped { hoot.prompt.out("(their address doesn't support zaps, so it was sent as a plain tip)\n") }
-    if payment.preimage.len() > 0 { hoot.prompt.out("Preimage: ${payment.preimage}\n") }
+    if payment.preimage.len() > 0 { hoot.prompt.out("Preimage: ${terminal.sanitize(payment.preimage)}\n") }
     0
 }

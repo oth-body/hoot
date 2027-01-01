@@ -72,3 +72,22 @@ test "relays_for prefers the -r override" {
         assert relays_for(with_override) == ["wss://one.example", "wss://two.example"]
     }
 }
+
+test "newest_kind_event picks the newest verified event by that author" {
+    provide { std.sys.Host } {
+        let sk: [u8; 32] = [0u8; 32]
+        sk[31] = 1u8
+        let author = hoot.sign.pubkey_hex(sk)?
+        let old = hoot.sign.sign(hoot.event.Event { created_at: 10u64, kind: 0, content: "{\"name\":\"old\"}" }, sk)?
+        let new = hoot.sign.sign(hoot.event.Event { created_at: 20u64, kind: 0, content: "{\"name\":\"new\"}" }, sk)?
+        let wrong_kind = hoot.sign.sign(hoot.event.Event { created_at: 30u64, kind: 1, content: "{}" }, sk)?
+        let other_sk: [u8; 32] = [0u8; 32]
+        other_sk[31] = 2u8
+        let other = hoot.sign.sign(hoot.event.Event { created_at: 40u64, kind: 0, content: "{}" }, other_sk)?
+        let forged = old.clone()
+        forged.created_at = 50u64
+        let picked = newest_kind_event([old, new, wrong_kind, other, forged], 0u64, author)
+        assert picked is Option.Some(ev) && ev.content == "{\"name\":\"new\"}"
+        assert newest_kind_event([], 0u64, author) is Option.None
+    }
+}

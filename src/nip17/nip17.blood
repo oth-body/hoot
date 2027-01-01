@@ -56,17 +56,17 @@ pub struct DirectMessage {
 }
 
 /// A random usable secp256k1 secret key.
-pub fn random_key() -> [u8; 32] needs { std.sys.Random } {
+pub fn random_key() -> [u8; 32] needs { std.sys.Random } fails { DmError } {
     let out: [u8; 32] = [0u8; 32]
     for _ in 0..16 {
         let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
-            std.os.Errno { .. } => [],
+            std.os.Errno { .. } => fail DmError.BadKey,
         }
         if raw.len() != 32 { continue }
         for i in 0..32 { out[i] = raw[i] }
         if hoot.secp256k1.seckey_is_valid(out) { return out }
     }
-    out
+    fail DmError.BadKey
 }
 
 priv fn hex_bytes(s: str) -> Vec<u8> {
@@ -85,7 +85,8 @@ priv fn conversation(sk: [u8], peer_hex: str) -> [u8; 32] fails { DmError } {
 
 priv fn seal_text(key: [u8; 32], text: str) -> str needs { std.sys.Random } fails { DmError } {
     try {
-        hoot.nip44.encrypt(key, text, hoot.nip44.random_nonce())?
+        let nonce = hoot.nip44.random_nonce()?
+        hoot.nip44.encrypt(key, text, nonce)?
     } catch {
         hoot.nip44.Nip44Error.TooLong => fail DmError.BadText,
         _ => fail DmError.Crypto,
@@ -137,7 +138,7 @@ pub fn wrap(sk: [u8], recipient_hex: str, text: str, created_at: u64, ephemeral_
     let seal_key = conversation(sk, recipient_hex)?
     let seal = hoot.event.Event {
         pubkey: sender_hex
-        created_at: created_at
+        created_at: wrap_created_at
         kind: SEAL_KIND
         content: seal_text(seal_key, std.json.encode(inner))?
     }
@@ -162,6 +163,7 @@ pub fn wrap(sk: [u8], recipient_hex: str, text: str, created_at: u64, ephemeral_
 /// Returns `.None` for anything that is not a readable wrap for this key.
 pub fn unwrap(sk: [u8], wrap_ev: hoot.event.Event) -> Option<DirectMessage> {
     if wrap_ev.kind != GIFT_WRAP_KIND { return .None }
+    if !hoot.sign.verify(wrap_ev) { return .None }
     let me = try {
         hoot.sign.pubkey_hex(sk)?
     } catch {
@@ -199,6 +201,31 @@ pub fn unwrap(sk: [u8], wrap_ev: hoot.event.Event) -> Option<DirectMessage> {
         content: inner.content
         wrap_id: wrap_ev.id.clone()
     })
+}
+
+/// The `relay` tags of the newest verified kind 10050 inbox-relay list from `events` for
+/// `pubkey`, de-duplicated in tag order. Invalid URLs and unrelated events are ignored.
+pub fn inbox_relay_urls(events: Vec<hoot.event.Event>, pubkey: str) -> Vec<str> {
+    let newest: Option<hoot.event.Event> = Option.None
+    let newest_at: u64 = 0
+    for ev in events {
+        if ev.kind != 10050u64 || ev.pubkey != pubkey || !hoot.sign.verify(ev) { continue }
+        if newest is .None || ev.created_at > newest_at {
+            newest_at = ev.created_at
+            newest = Option.Some(ev.clone())
+        }
+    }
+    let out: Vec<str> = []
+    let .Some(list) = newest else { return out }
+    let seen = std.Set.new<str>()
+    for tag in list.tags {
+        if tag.len() >= 2 && tag[0] == "relay"
+            && (tag[1].starts_with("wss://") || tag[1].starts_with("ws://"))
+        {
+            if seen.insert(tag[1].clone()) { out.push(tag[1].clone()) }
+        }
+    }
+    out
 }
 
 /// The filter that fetches the gift wraps addressed to `my_pubkey_hex`.

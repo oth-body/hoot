@@ -29,7 +29,7 @@ impl std.Show for StoreError {
             .BadFormat => s.push("secret key must be 64 hex chars; nsec support lands with hoot.nip19"),
             .BadPassword => s.push("wrong password for this profile"),
             .NotFound => s.push("profile or stored secret not found"),
-            .WeakKey => s.push("secret key is empty, all zeros, or not 32 bytes"),
+            .WeakKey => s.push("secret key is not a valid secp256k1 key"),
         }
     }
 }
@@ -92,7 +92,7 @@ pub fn relay_list() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 /// Writes `relays` to `config_dir()/relays.txt`, one URL per line (as given, in order).
 pub fn save_relays(relays: Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     ensure_config_dir()?
-    std.sys.write_text(std.path.join(config_dir(), "relays.txt"), std.text.join(relays, "\n"))?
+    write_private(std.path.join(config_dir(), "relays.txt"), std.text.join(relays, "\n"))?
 }
 
 /// Every saved profile, in stored order.
@@ -172,8 +172,7 @@ pub fn delete_profile(profile_id: str) needs { std.sys.Env, std.sys.Fs } fails {
     write_store(store)?
 }
 
-/// Backfills a profile's hex public key once `hoot.secp256k1` can derive it; `add_profile` stores
-/// `pubkey: ""` until then.
+/// Backfills a profile's hex public key after the caller derives it from the stored key.
 pub fn set_profile_pubkey(id: str, pubkey_hex: str) needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
     let store = read_store()?
     let idx = find_index(store, id) catch { std.NotFound { .. } => fail StoreError.NotFound }
@@ -183,11 +182,11 @@ pub fn set_profile_pubkey(id: str, pubkey_hex: str) needs { std.sys.Env, std.sys
     write_store(store)?
 }
 
-/// Stores the NWC connection string at `config_dir()/nwc.txt` (plain text; Blood's `std.sys.Fs`
-/// has no 0600-equivalent, so the file inherits the config directory's permissions).
+/// Stores the NWC connection string at `config_dir()/nwc.txt`. The file is created with mode 0600
+/// because it contains the wallet secret.
 pub fn save_nwc(uri: str) needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
     ensure_config_dir() catch { std.sys.IoError { .. } => fail StoreError.Io }
-    std.sys.write_text(std.path.join(config_dir(), "nwc.txt"), uri) catch { std.sys.IoError { .. } => fail StoreError.Io }
+    write_private(std.path.join(config_dir(), "nwc.txt"), uri) catch { std.sys.IoError { .. } => fail StoreError.Io }
 }
 
 /// Reads the NWC connection string; fails `NotFound` when `config_dir()/nwc.txt` does not exist.
@@ -203,7 +202,13 @@ pub fn load_nwc() -> str needs { std.sys.Env, std.sys.Fs } fails { StoreError } 
 // ---- internals ---------------------------------------------------------------
 
 fn ensure_config_dir() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(config_dir())?
+    let path = config_dir()
+    if exists_quiet(path.clone()) { return }
+    let parent = std.path.parent(path.clone()) catch { std.NotFound { .. } => "" }
+    if parent.len() > 0 && !exists_quiet(parent.clone()) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.create_dir_mode(path, 448u32)?
 }
 
 fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
@@ -244,9 +249,25 @@ fn read_store() -> StoreFile needs { std.sys.Env, std.sys.Fs } fails { StoreErro
 
 fn write_store(store: StoreFile) needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
     ensure_config_dir() catch { std.sys.IoError { .. } => fail StoreError.Io }
-    std.sys.write_text(std.path.join(config_dir(), "profiles.json"), std.json.encode_pretty(store)) catch {
+    write_private(std.path.join(config_dir(), "profiles.json"), std.json.encode_pretty(store)) catch {
         std.sys.IoError { .. } => fail StoreError.Io,
     }
+}
+
+/// Atomically writes `text` to `path` with permission bits 0600.
+fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 384u32)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        f.write_all(std.bytes.of_str(text))?
+    }
+    match wrote {
+        .Ok(_) => (),
+        .Err(err) => {
+            f.abort()
+            fail err
+        },
+    }
+    f.commit()?
 }
 
 /// Reads the store for callers that cannot fail: any problem is an empty store.
@@ -274,7 +295,9 @@ fn unlock_entry(entry: StoredProfile, password: str) -> [u8; 32] fails { StoreEr
     let nonce = decode_hex12(entry.nonce)?
     let sealed = std.enc.hex_decode_vec(entry.ciphertext) catch { std.Malformed { .. } => fail StoreError.BadFormat }
     let key = derive_key(password, salt)?
-    decrypt(key, nonce, sealed.view_of())?
+    let out = decrypt(key, nonce, sealed.view_of())?
+    if !hoot.secp256k1.seckey_is_valid(out) { fail StoreError.WeakKey }
+    out
 }
 
 /// Parses a secret key as 64 hex chars (either case). `nsec1…` is rejected here because bech32
@@ -287,15 +310,8 @@ fn parse_seckey(s: str) -> [u8; 32] fails { StoreError } {
     let out: [u8; 32] = [0u8; 32]
     let n = std.enc.hex_decode(t, mut out) catch { std.Malformed { .. } => fail StoreError.BadFormat }
     if n != 32u64 { fail StoreError.WeakKey }
-    if all_zero(out) { fail StoreError.WeakKey }
+    if !hoot.secp256k1.seckey_is_valid(out) { fail StoreError.WeakKey }
     out
-}
-
-fn all_zero(b: [u8]) -> bool {
-    for x in b {
-        if x != 0u8 { return false }
-    }
-    true
 }
 
 fn derive_key(password: str, salt: [u8]) -> [u8; 32] fails { StoreError } {

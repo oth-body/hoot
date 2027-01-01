@@ -85,3 +85,28 @@ test "the inbox filter asks for gift wraps addressed to me" {
     let f = inbox_filter("aa", 50u64)
     assert hoot.relay.filter_json(f) == "{\"kinds\":[1059],\"#p\":[\"aa\"],\"limit\":50}"
 }
+
+test "inbox_relay_urls reads the newest verified relay list" {
+    provide { std.sys.Host } {
+        let sk = recipient_key()
+        let pubkey = hoot.sign.pubkey_hex(sk)?
+        let older = hoot.sign.sign(hoot.event.Event {
+            created_at: 10u64
+            kind: 10050u64
+            tags: [["relay", "wss://old.example"], ["relay", "wss://same.example"]]
+        }, sk)?
+        let newer = hoot.sign.sign(hoot.event.Event {
+            created_at: 20u64
+            kind: 10050u64
+            tags: [["relay", "wss://new.example"], ["relay", "wss://new.example"], ["relay", "http://bad.example"]]
+        }, sk)?
+        let other = hoot.sign.sign(hoot.event.Event {
+            created_at: 30u64
+            kind: 10050u64
+            tags: [["relay", "wss://other.example"]]
+        }, sender_key())?
+        let urls = inbox_relay_urls([older, newer, other], pubkey)
+        assert urls == ["wss://new.example"]
+        assert inbox_relay_urls([], pubkey).len() == 0
+    }
+}

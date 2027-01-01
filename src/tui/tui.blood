@@ -42,6 +42,8 @@ pub struct State {
     pub secret: Option<[u8; 32]> = Option.None
     /// Set when the current screen needs to load from relays; the app clears it after loading.
     pub reload: bool = false
+    /// Set when the user asks to publish the composed note from a key chord.
+    pub publish_requested: bool = false
 }
 
 /// The first eight characters of a hex key.
@@ -177,9 +179,13 @@ fn is_key(ev: terminal.Event, c: u32) -> bool {
 /// Applies one terminal event to `s` and returns the action to take.
 pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action {
     if ev is .Key { code, mods, kind, .. } {
-        if code == 3u32 { return .Quit }
+        let ctrl = (mods & terminal.MOD_CTRL) != 0
+        if code == 3u32 || (ctrl && code == 99u32) { return .Quit }
         if s.screen == .Post {
-            if code == 4u32 && (mods & terminal.MOD_CTRL) != 0 { return .None }
+            if ctrl && code == 100u32 {
+                s.publish_requested = true
+                return .Redraw
+            }
             if code == 27u32 { s.screen = .Home; return .Redraw }
             let key = tui.KeyEvent { code: code, mods: mods, kind: kind }
             let _ = s.input.handle_key(key)

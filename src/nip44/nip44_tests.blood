@@ -280,7 +280,7 @@ test "a long message round-trips" {
         let key = hex32(msg_key_conversation_key())
         let text = ""
         for _ in 0..5000 { text.push("hoot ") }
-        let payload = encrypt(key, text, random_nonce())?
+        let payload = encrypt(key, text, random_nonce()?)?
         assert decrypt(key, payload)? == text
     }
 }

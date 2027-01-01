@@ -80,23 +80,23 @@ test "npub nsec note match the nips examples" {
     assert note_encode("d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68") == "note16j3hy4lg5ecxugeltun07zp40aw6dym040fr50r4hwlhzffyef5qwmtep5"
 }
 
-test "nprofile bech32m round-trips with relays" {
-    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaks8r50qr"
+test "nprofile uses bech32 and round-trips with relays" {
+    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p"
     let (pk, relays) = nprofile_decode(s)?
     assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
     assert relays == ["wss://r.x.com", "wss://djbas.sadkb.com"]
     assert nprofile_encode(pk, relays) == s
 }
 
-test "nevent bech32m round-trips id, relays and author" {
-    let s = "nevent1qqsdfgmj2l52vurwyvl47fhlpq6h7hdxjdh6h536836mh0m3y5jv56qpz3mhxue69uhhyetvv9ujuerpd46hxtnfduq3wamnwvaz7tmjv4kxz7fwv4uxzmtsd3jjucm0d5pzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vak8mmc8"
+test "nevent uses bech32 and round-trips id, relays and author" {
+    let s = "nevent1qqsdfgmj2l52vurwyvl47fhlpq6h7hdxjdh6h536836mh0m3y5jv56qpz3mhxue69uhhyetvv9ujuerpd46hxtnfduq3wamnwvaz7tmjv4kxz7fwv4uxzmtsd3jjucm0d5pzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053varmtha9"
     let (id, relays, author) = nevent_decode(s)?
     assert id == "d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68"
     assert relays == ["wss://relay.damus.io", "wss://relay.example.com"]
     assert author == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
     assert nevent_encode(id, relays, author) == s
     // author and relays are optional and may be omitted
-    let bare = "nevent1qqsdfgmj2l52vurwyvl47fhlpq6h7hdxjdh6h536836mh0m3y5jv56qx2vzz7"
+    let bare = "nevent1qqsdfgmj2l52vurwyvl47fhlpq6h7hdxjdh6h536836mh0m3y5jv56qnkuw8u"
     let (id2, relays2, author2) = nevent_decode(bare)?
     assert id2 == "d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68"
     assert relays2 == []
@@ -104,8 +104,8 @@ test "nevent bech32m round-trips id, relays and author" {
     assert nevent_encode(id2, [], "") == bare
 }
 
-test "naddr bech32m round-trips identifier, pubkey, kind and relays" {
-    let s = "naddr1qqrhgetnwskkjeqpz3mhxue69uhhyetvv9ujuerpd46hxtnfdupzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqvzqqqr4guhzwk9w"
+test "naddr uses bech32 and round-trips identifier, pubkey, kind and relays" {
+    let s = "naddr1qqrhgetnwskkjeqpz3mhxue69uhhyetvv9ujuerpd46hxtnfdupzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqvzqqqr4guz776qv"
     let (identifier, pk, kind, relays) = naddr_decode(s)?
     assert identifier == "test-id"
     assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
@@ -115,7 +115,7 @@ test "naddr bech32m round-trips identifier, pubkey, kind and relays" {
 }
 
 test "naddr with an empty identifier and no relays round-trips" {
-    let s = "naddr1qqqqygpm7rrrljungc6q0tuh5hj7ue863q73qlheu4vywtzwhx42a7j9n5psgqqqqqqslv5nsl"
+    let s = "naddr1qqqqygpm7rrrljungc6q0tuh5hj7ue863q73qlheu4vywtzwhx42a7j9n5psgqqqqqqs2syl4a"
     let (identifier, pk, kind, relays) = naddr_decode(s)?
     assert identifier == ""
     assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
@@ -125,7 +125,7 @@ test "naddr with an empty identifier and no relays round-trips" {
 }
 
 test "unknown TLV types are ignored on decode" {
-    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8wgq3skycmyqyxhwumn8ghj7u3w0qhxxmmd83t2wl"
+    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mg9qyqs98fwnx"
     let (pk, relays) = nprofile_decode(s)?
     assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
     assert relays == ["wss://r.x.com"]
@@ -148,14 +148,24 @@ test "truncated TLV is rejected" {
     assert (try nprofile_decode("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpz3mhxue69uhhytnc9e3k7mg36f4kw")).is_err()
 }
 
-test "legacy bech32 TLV entity is rejected by the bech32m codec" {
-    // The NIP-19 example is a classic bech32 string; nprofile_decode requires bech32m.
-    assert (try nprofile_decode("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p")).is_err()
-}
-
 test "non-hex and wrong-length hex inputs produce an empty encoding" {
     assert npub_encode("") == ""
     assert npub_encode("3bf0c63f") == ""
     assert npub_encode("gbf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d") == ""
     assert nsec_encode("67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92f") == ""
+}
+
+test "the NIP-19 spec nprofile example decodes" {
+    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p"
+    let (pubkey, relays) = nprofile_decode(s)?
+    assert pubkey == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    assert relays == ["wss://r.x.com", "wss://djbas.sadkb.com"]
+    assert nprofile_encode(pubkey, relays) == s
+}
+
+test "a bech32m nprofile still decodes" {
+    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaks8r50qr"
+    let (pubkey, relays) = nprofile_decode(s)?
+    assert pubkey == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    assert relays == ["wss://r.x.com", "wss://djbas.sadkb.com"]
 }
