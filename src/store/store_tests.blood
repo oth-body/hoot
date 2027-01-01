@@ -1,0 +1,137 @@
+namespace hoot.store
+
+/// Deterministic but advancing `std.sys.Random` for tests: each `bytes(n)` call draws from a
+/// SplitMix64 stream seeded with a shared counter that moves forward by `n` every call, so ids,
+/// salts and nonces differ between calls while every run replays identically.
+priv layer SeqRandom: std.sys.Random {
+    let nxt: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed = std.sync.Atomic.fetch_add(nxt, n, std.sync.Ordering.SeqCst)
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+const SK_HEX: str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+test "config_dir honours HOOT_CONFIG_DIR, then XDG_CONFIG_HOME, then HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/override")
+        assert config_dir() == "/override"
+        std.sys.Env.Test.unset("HOOT_CONFIG_DIR")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.unset("HOME")
+        assert config_dir() == "/xdg/hoot"
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert config_dir() == "/home/u/.config/hoot"
+    }
+}
+
+test "relay_list returns the built-in defaults when no file exists" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        assert relay_list() == ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
+    }
+}
+
+test "relay_list ignores comments and blanks and de-duplicates" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/relays.txt", "wss://relay.damus.io\n\n// a comment\nwss://nos.lol\nwss://relay.damus.io\n")?
+        assert relay_list() == ["wss://relay.damus.io", "wss://nos.lol"]
+    }
+}
+
+test "save_relays round-trips through relay_list" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        save_relays(["wss://a.example", "wss://b.example", "wss://a.example"])?
+        assert relay_list() == ["wss://a.example", "wss://b.example"]
+    }
+}
+
+test "add_profile lists, defaults to, and unlocks the new profile" {
+    provide { std.sys.MemFs, std.sys.Env.Test, SeqRandom, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        let p = add_profile("alice", SK_HEX, "hunter2")?
+        assert p.name == "alice"
+        assert p.pubkey == ""
+        assert p.id.len() == 16u64
+        let profiles = list_profiles()
+        assert profiles.len() == 1u64
+        assert profiles[0].id == p.id
+        let d = default_profile()
+        assert d is Option.Some { value } && value == p
+        assert std.enc.hex_str(unlock(p.id, "hunter2")?) == SK_HEX
+    }
+}
+
+test "unlock rejects a wrong password and an unknown id" {
+    provide { std.sys.MemFs, std.sys.Env.Test, SeqRandom, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        let p = add_profile("alice", SK_HEX, "right")?
+        let bad = try unlock(p.id, "wrong")
+        assert bad is Result.Err { error } && error == StoreError.BadPassword
+        let missing = try unlock("ffffffffffffffff", "right")
+        assert missing is Result.Err { error } && error == StoreError.NotFound
+    }
+}
+
+test "add_profile rejects nsec, short keys, and all-zero keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test, SeqRandom, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        let r1 = try add_profile("n", "nsec1qqqqqqqqqqqqqqq", "pw")
+        assert r1 is Result.Err { error } && error == StoreError.BadFormat
+        let r2 = try add_profile("short", "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "pw")
+        assert r2 is Result.Err { error } && error == StoreError.WeakKey
+        let r3 = try add_profile("zero", "0000000000000000000000000000000000000000000000000000000000000000", "pw")
+        assert r3 is Result.Err { error } && error == StoreError.WeakKey
+    }
+}
+
+test "delete_profile removes the profile and clears last_used" {
+    provide { std.sys.MemFs, std.sys.Env.Test, SeqRandom, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        let a = add_profile("first", SK_HEX, "pw")?
+        let b = add_profile("second", SK_HEX, "pw")?
+        let d0 = default_profile()
+        assert d0 is Option.Some { value } && value.id == b.id
+        delete_profile(b.id)?
+        assert list_profiles().len() == 1u64
+        assert list_profiles()[0].id == a.id
+        let d1 = default_profile()
+        assert d1 is Option.Some { value } && value.id == a.id
+        let gone = try delete_profile(b.id)
+        assert gone is Result.Err { error } && error == StoreError.NotFound
+    }
+}
+
+test "save_nwc and load_nwc round-trip; load_nwc fails NotFound with no file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        let r0 = try load_nwc()
+        assert r0 is Result.Err { error } && error == StoreError.NotFound
+        save_nwc("nostr+walletconnect://seed")?
+        assert load_nwc()? == "nostr+walletconnect://seed"
+    }
+}
+
+test "two profiles with the same password get distinct salts and ciphertexts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, SeqRandom, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOOT_CONFIG_DIR", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        let a = add_profile("one", SK_HEX, "same")?
+        let b = add_profile("two", SK_HEX, "same")?
+        assert a.id != b.id
+        let store = read_store()?
+        assert store.profiles.len() == 2u64
+        assert store.profiles[0].salt != store.profiles[1].salt
+        assert store.profiles[0].ciphertext != store.profiles[1].ciphertext
+    }
+}

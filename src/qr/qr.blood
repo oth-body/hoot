@@ -1,0 +1,651 @@
+namespace hoot.qr
+
+/// Errors that can arise while encoding a QR code.
+pub enum QrError {
+    TooLong,
+    Unsupported,
+}
+
+impl std.Show for QrError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .TooLong => s.push("input does not fit in a version 20 QR code at level M"),
+            .Unsupported => s.push("unsupported QR option"),
+        }
+    }
+}
+
+/// A QR code module matrix, row-major with no quiet zone. `size` is
+/// `17 + 4*version`, and `modules[y*size + x]` is the module at row `y`,
+/// column `x`; `true` means a dark module.
+pub struct Matrix {
+    pub size: u64,
+    pub modules: Vec<bool>,
+}
+
+/// Encode `text` as a QR code: byte mode (0100), ECC level M, the smallest
+/// version in 1..=20 that fits. Fails `QrError.TooLong` when `text` does not
+/// fit in version 20 at level M.
+pub fn encode(text: str) -> Matrix fails { QrError } {
+    let data = std.bytes.of_str(text)
+    let version = select_version(data.len())?
+    let size = 17 + 4 * version
+    let bits = build_data_bits(data, version)
+    let data_codewords = bits_to_bytes(bits)
+    let codewords = build_codewords(data_codewords, version)
+
+    let blank = build_blank(version)
+    let best: Vec<bool> = []
+    let best_penalty: u64 = 0
+    for m in 0..8 {
+        let mods = blank.clone()
+        place_format(mut mods, size, m)
+        place_version(mut mods, size, version)
+        place_data(mut mods, size, codewords, m)
+        let b = finalize(mods)
+        let p = penalty(b, size)
+        if m == 0 || p < best_penalty {
+            best_penalty = p
+            best = b
+        }
+    }
+    Matrix { size: size, modules: best }
+}
+
+/// Render a matrix as terminal rows using the half-block glyphs `█`, `▀`, `▄`
+/// and a space. Each text line covers two module rows; the odd-sized matrix
+/// leaves the bottom half of the final line light. `quiet_zone` blank lines are
+/// added above and below, and `quiet_zone` blanks modules (spaces) left and
+/// right.
+pub fn render_lines(m: Matrix, quiet_zone: u64) -> Vec<str> {
+    let size = m.size
+    let width = size + 2 * quiet_zone
+    let lines: Vec<str> = []
+    for _ in 0..quiet_zone {
+        lines.push(blank_line(width))
+    }
+    let half = (size + 1) / 2
+    for y in 0..half {
+        let line = ""
+        push_spaces(mut line, quiet_zone)
+        for x in 0..size {
+            let top = m.modules[y * 2 * size + x]
+            let bottom = if y * 2 + 1 < size { m.modules[(y * 2 + 1) * size + x] } else { false }
+            push_glyph(mut line, top, bottom)
+        }
+        push_spaces(mut line, quiet_zone)
+        lines.push(line)
+    }
+    for _ in 0..quiet_zone {
+        lines.push(blank_line(width))
+    }
+    lines
+}
+
+// --- helpers -------------------------------------------------------------
+
+const G15: u64 = 0x537
+const G15_MASK: u64 = 0x5412
+const G18: u64 = 0x1F25
+const PAD0: u64 = 0xEC
+const PAD1: u64 = 0x11
+
+priv struct BlockInfo {
+    ec: u64
+    g1_count: u64
+    g1_data: u64
+    g2_count: u64
+    g2_data: u64
+}
+
+/// Reed-Solomon block structure for ECC level M, versions 1..=20:
+/// `ec` error-correction codewords per block, `g1_count` blocks of `g1_data`
+/// data codewords, then `g2_count` blocks of `g2_data` data codewords.
+priv fn block_info(version: u64) -> BlockInfo {
+    match version {
+        1 => BlockInfo { ec: 10, g1_count: 1, g1_data: 16, g2_count: 0, g2_data: 0 }
+        2 => BlockInfo { ec: 16, g1_count: 1, g1_data: 28, g2_count: 0, g2_data: 0 }
+        3 => BlockInfo { ec: 26, g1_count: 1, g1_data: 44, g2_count: 0, g2_data: 0 }
+        4 => BlockInfo { ec: 18, g1_count: 2, g1_data: 32, g2_count: 0, g2_data: 0 }
+        5 => BlockInfo { ec: 24, g1_count: 2, g1_data: 43, g2_count: 0, g2_data: 0 }
+        6 => BlockInfo { ec: 16, g1_count: 4, g1_data: 27, g2_count: 0, g2_data: 0 }
+        7 => BlockInfo { ec: 18, g1_count: 4, g1_data: 31, g2_count: 0, g2_data: 0 }
+        8 => BlockInfo { ec: 22, g1_count: 2, g1_data: 38, g2_count: 2, g2_data: 39 }
+        9 => BlockInfo { ec: 22, g1_count: 3, g1_data: 36, g2_count: 2, g2_data: 37 }
+        10 => BlockInfo { ec: 26, g1_count: 4, g1_data: 43, g2_count: 1, g2_data: 44 }
+        11 => BlockInfo { ec: 30, g1_count: 1, g1_data: 50, g2_count: 4, g2_data: 51 }
+        12 => BlockInfo { ec: 22, g1_count: 6, g1_data: 36, g2_count: 2, g2_data: 37 }
+        13 => BlockInfo { ec: 22, g1_count: 8, g1_data: 37, g2_count: 1, g2_data: 38 }
+        14 => BlockInfo { ec: 24, g1_count: 4, g1_data: 40, g2_count: 5, g2_data: 41 }
+        15 => BlockInfo { ec: 24, g1_count: 5, g1_data: 41, g2_count: 5, g2_data: 42 }
+        16 => BlockInfo { ec: 28, g1_count: 7, g1_data: 45, g2_count: 3, g2_data: 46 }
+        17 => BlockInfo { ec: 28, g1_count: 10, g1_data: 46, g2_count: 1, g2_data: 47 }
+        18 => BlockInfo { ec: 26, g1_count: 9, g1_data: 43, g2_count: 4, g2_data: 44 }
+        19 => BlockInfo { ec: 26, g1_count: 3, g1_data: 44, g2_count: 11, g2_data: 45 }
+        20 => BlockInfo { ec: 26, g1_count: 3, g1_data: 41, g2_count: 13, g2_data: 42 }
+        _ => BlockInfo { ec: 0, g1_count: 0, g1_data: 0, g2_count: 0, g2_data: 0 }
+    }
+}
+
+/// Number of data codewords for a version at level M.
+priv fn data_codewords(version: u64) -> u64 {
+    let b = block_info(version)
+    b.g1_count * b.g1_data + b.g2_count * b.g2_data
+}
+
+/// Alignment pattern center positions by version (1..=20).
+priv fn alignment_positions(version: u64) -> Vec<u64> {
+    match version {
+        1 => []
+        2 => [6, 18]
+        3 => [6, 22]
+        4 => [6, 26]
+        5 => [6, 30]
+        6 => [6, 34]
+        7 => [6, 22, 38]
+        8 => [6, 24, 42]
+        9 => [6, 26, 46]
+        10 => [6, 28, 50]
+        11 => [6, 30, 54]
+        12 => [6, 32, 58]
+        13 => [6, 34, 62]
+        14 => [6, 26, 46, 66]
+        15 => [6, 26, 48, 70]
+        16 => [6, 26, 50, 74]
+        17 => [6, 30, 54, 78]
+        18 => [6, 30, 56, 82]
+        19 => [6, 30, 58, 86]
+        20 => [6, 34, 62, 90]
+        _ => []
+    }
+}
+
+priv fn select_version(byte_len: u64) -> u64 fails { QrError } {
+    for v in 1..21 {
+        let cc_bits: u64 = if v < 10 { 8 } else { 16 }
+        let dc = data_codewords(v)
+        if 4 + cc_bits + 8 * byte_len <= dc * 8 { return v }
+    }
+    fail QrError.TooLong
+}
+
+// --- bit stream ----------------------------------------------------------
+
+priv fn push_bits(mut bits: Vec<bool>, value: u64, width: u64) {
+    for i in 0..width {
+        let bit = (value >> (width - 1 - i)) & 1 == 1
+        bits.push(bit)
+    }
+}
+
+priv fn build_data_bits(data: Vec<u8>, version: u64) -> Vec<bool> {
+    let cc_bits = if version < 10 { 8 } else { 16 }
+    let capacity = data_codewords(version) * 8
+    let bits: Vec<bool> = []
+    push_bits(mut bits, 4, 4)
+    push_bits(mut bits, data.len(), cc_bits)
+    for b in data {
+        push_bits(mut bits, b.to_u64(), 8)
+    }
+    let rem = capacity - bits.len()
+    let term = if rem < 4 { rem } else { 4 }
+    for _ in 0..term {
+        bits.push(false)
+    }
+    while bits.len() % 8 != 0 {
+        bits.push(false)
+    }
+    let alt = false
+    while bits.len() < capacity {
+        let pad = if alt { PAD1 } else { PAD0 }
+        push_bits(mut bits, pad, 8)
+        alt = !alt
+    }
+    bits
+}
+
+priv fn bits_to_bytes(bits: Vec<bool>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..(bits.len() / 8) {
+        let b: u64 = 0
+        for k in 0..8 {
+            if bits[i * 8 + k] { b = b | (1 << (7 - k)) }
+        }
+        out.push(b.to_u8())
+    }
+    out
+}
+
+// --- Reed-Solomon --------------------------------------------------------
+
+priv fn gf_mul(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    let p: u64 = 0
+    while y != 0 {
+        if y & 1 == 1 { p ^= x }
+        y >>= 1
+        x <<= 1
+        if x & 0x100 != 0 { x ^= 0x11D }
+    }
+    p
+}
+
+priv fn poly_mul(p: Vec<u64>, q: Vec<u64>) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(p.len() + q.len() - 1, 0)
+    for i in 0..p.len() {
+        for j in 0..q.len() {
+            r[i + j] = r[i + j] ^ gf_mul(p[i], q[j])
+        }
+    }
+    r
+}
+
+priv fn generator_poly(ec_count: u64) -> Vec<u64> {
+    let gen: Vec<u64> = [1]
+    let alpha: u64 = 1
+    for i in 0..ec_count {
+        gen = poly_mul(gen, [1, alpha])
+        alpha = gf_mul(alpha, 2)
+    }
+    gen
+}
+
+priv fn rs_ec(data: Vec<u8>, ec_count: u64) -> Vec<u8> {
+    let gen = generator_poly(ec_count)
+    let msg: Vec<u64> = Vec.with_capacity(data.len() + ec_count)
+    for b in data {
+        msg.push(b.to_u64())
+    }
+    for _ in 0..ec_count {
+        msg.push(0)
+    }
+    let dlen = data.len()
+    for i in 0..dlen {
+        let coef = msg[i]
+        if coef != 0 {
+            for j in 0..ec_count + 1 {
+                msg[i + j] = msg[i + j] ^ gf_mul(gen[j], coef)
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(ec_count)
+    for i in 0..ec_count {
+        out.push(msg[dlen + i].to_u8())
+    }
+    out
+}
+
+priv fn build_codewords(data: Vec<u8>, version: u64) -> Vec<u8> {
+    let b = block_info(version)
+    let n_blocks = b.g1_count + b.g2_count
+    let blocks: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    for i in 0..n_blocks {
+        let len = if i < b.g1_count { b.g1_data } else { b.g2_data }
+        let blk: Vec<u8> = []
+        for _ in 0..len {
+            blk.push(data[pos])
+            pos += 1
+        }
+        blocks.push(blk)
+    }
+    let ecs: Vec<Vec<u8>> = []
+    for blk in blocks {
+        ecs.push(rs_ec(blk, b.ec))
+    }
+    let out: Vec<u8> = []
+    let max_d = if b.g1_data > b.g2_data { b.g1_data } else { b.g2_data }
+    for i in 0..max_d {
+        for blk in blocks {
+            if blk.len() > i { out.push(blk[i]) }
+        }
+    }
+    for i in 0..b.ec {
+        for e in ecs {
+            out.push(e[i])
+        }
+    }
+    out
+}
+
+// --- module placement ----------------------------------------------------
+
+priv fn set_opt(mut mods: Vec<Option<bool>>, size: u64, row: i64, col: i64, v: bool) {
+    if row < 0 || col < 0 || row >= size.to_i64() || col >= size.to_i64() { return }
+    mods[row.to_u64() * size + col.to_u64()] = .Some(v)
+}
+
+priv fn set_bool(mut mods: Vec<Option<bool>>, size: u64, row: u64, col: u64, v: bool) {
+    mods[row * size + col] = .Some(v)
+}
+
+priv fn finder_dark(r: u64, c: u64) -> bool {
+    (r >= 1 && r <= 7 && (c == 1 || c == 7))
+        || (c >= 1 && c <= 7 && (r == 1 || r == 7))
+        || (r >= 3 && r <= 5 && c >= 3 && c <= 5)
+}
+
+priv fn place_finder(mut mods: Vec<Option<bool>>, size: u64, br: i64, bc: i64) {
+    for r in 0..9 {
+        for c in 0..9 {
+            let row: i64 = br + r.to_i64() - 1
+            let col: i64 = bc + c.to_i64() - 1
+            set_opt(mut mods, size, row, col, finder_dark(r, c))
+        }
+    }
+}
+
+priv fn place_alignment(mut mods: Vec<Option<bool>>, size: u64, version: u64) {
+    let pos = alignment_positions(version)
+    for row in pos {
+        for col in pos {
+            if mods[row * size + col] is .None {
+                for r in 0..5 {
+                    for c in 0..5 {
+                        let dark = r == 0 || r == 4 || c == 0 || c == 4 || (r == 2 && c == 2)
+                        set_opt(mut mods, size, row.to_i64() + r.to_i64() - 2, col.to_i64() + c.to_i64() - 2, dark)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn place_timing(mut mods: Vec<Option<bool>>, size: u64) {
+    for r in 8..size - 8 {
+        if mods[r * size + 6] is .None {
+            mods[r * size + 6] = .Some(r % 2 == 0)
+        }
+    }
+    for c in 8..size - 8 {
+        if mods[6 * size + c] is .None {
+            mods[6 * size + c] = .Some(c % 2 == 0)
+        }
+    }
+}
+
+priv fn build_blank(version: u64) -> Vec<Option<bool>> {
+    let size = 17 + 4 * version
+    let mods: Vec<Option<bool>> = Vec.filled(size * size, .None)
+    place_finder(mut mods, size, 0, 0)
+    place_finder(mut mods, size, 0, size.to_i64() - 7)
+    place_finder(mut mods, size, size.to_i64() - 7, 0)
+    place_alignment(mut mods, size, version)
+    place_timing(mut mods, size)
+    mods
+}
+
+// --- format / version information ---------------------------------------
+
+priv fn bch_digit(n: u64) -> u64 {
+    let x = n
+    let d: u64 = 0
+    while x != 0 {
+        d += 1
+        x >>= 1
+    }
+    d
+}
+
+priv fn bch_format(data: u64) -> u64 {
+    let d = data << 10
+    while bch_digit(d) >= 11 {
+        d ^= G15 << (bch_digit(d) - 11)
+    }
+    ((data << 10) | d) ^ G15_MASK
+}
+
+priv fn bch_version(data: u64) -> u64 {
+    let d = data << 12
+    while bch_digit(d) >= 13 {
+        d ^= G18 << (bch_digit(d) - 13)
+    }
+    (data << 12) | d
+}
+
+priv fn place_format(mut mods: Vec<Option<bool>>, size: u64, mask: u64) {
+    let bits = bch_format(mask)
+    for i in 0..15 {
+        let v = (bits >> i) & 1 == 1
+        if i < 6 {
+            set_bool(mut mods, size, i, 8, v)
+        } else if i < 8 {
+            set_bool(mut mods, size, i + 1, 8, v)
+        } else {
+            set_bool(mut mods, size, size - 15 + i, 8, v)
+        }
+    }
+    for i in 0..15 {
+        let v = (bits >> i) & 1 == 1
+        if i < 8 {
+            set_bool(mut mods, size, 8, size - 1 - i, v)
+        } else if i == 8 {
+            set_bool(mut mods, size, 8, 7, v)
+        } else {
+            set_bool(mut mods, size, 8, 14 - i, v)
+        }
+    }
+    set_bool(mut mods, size, size - 8, 8, true)
+}
+
+priv fn place_version(mut mods: Vec<Option<bool>>, size: u64, version: u64) {
+    if version < 7 { return }
+    let bits = bch_version(version)
+    for i in 0..18 {
+        let v = (bits >> i) & 1 == 1
+        set_bool(mut mods, size, i / 3, i % 3 + size - 11, v)
+    }
+    for i in 0..18 {
+        let v = (bits >> i) & 1 == 1
+        set_bool(mut mods, size, i % 3 + size - 11, i / 3, v)
+    }
+}
+
+// --- data mapping --------------------------------------------------------
+
+priv fn mask_invert(mask: u64, i: u64, j: u64) -> bool {
+    match mask {
+        0 => (i + j) % 2 == 0
+        1 => i % 2 == 0
+        2 => j % 3 == 0
+        3 => (i + j) % 3 == 0
+        4 => (i / 2 + j / 3) % 2 == 0
+        5 => (i * j) % 2 + (i * j) % 3 == 0
+        6 => ((i * j) % 2 + (i * j) % 3) % 2 == 0
+        7 => ((i * j) % 3 + (i + j) % 2) % 2 == 0
+        _ => false
+    }
+}
+
+priv fn place_data(mut mods: Vec<Option<bool>>, size: u64, data: Vec<u8>, mask: u64) {
+    let dlen = data.len()
+    let byte_index: u64 = 0
+    let bit_index: u64 = 7
+    let row: i64 = size.to_i64() - 1
+    let inc: i64 = -1
+    let col: i64 = size.to_i64() - 1
+    while col > 0 {
+        let cc = col
+        if cc <= 6 { cc -= 1 }
+        let scanning = true
+        while scanning {
+            for k in 0..2 {
+                let c = cc - k.to_i64()
+                let idx = row.to_u64() * size + c.to_u64()
+                if mods[idx] is .None {
+                    let dark = false
+                    if byte_index < dlen {
+                        let b: u64 = data[byte_index].to_u64()
+                        dark = (b >> bit_index) & 1 == 1
+                    }
+                    if mask_invert(mask, row.to_u64(), c.to_u64()) { dark = !dark }
+                    mods[idx] = .Some(dark)
+                    if bit_index == 0 {
+                        bit_index = 7
+                        byte_index += 1
+                    } else {
+                        bit_index -= 1
+                    }
+                }
+            }
+            row += inc
+            if row < 0 || row >= size.to_i64() {
+                row -= inc
+                inc = -inc
+                scanning = false
+            }
+        }
+        col -= 2
+    }
+}
+
+// --- mask selection / penalties -----------------------------------------
+
+priv fn finalize(mods: Vec<Option<bool>>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(mods.len())
+    for m in mods {
+        out.push(m is .Some(true))
+    }
+    out
+}
+
+priv fn penalty(mods: Vec<bool>, size: u64) -> u64 {
+    penalty_r1(mods, size) + penalty_r2(mods, size) + penalty_r3(mods, size) + penalty_r4(mods, size)
+}
+
+priv fn penalty_r1(mods: Vec<bool>, size: u64) -> u64 {
+    let total: u64 = 0
+    for y in 0..size {
+        let run: u64 = 1
+        for x in 1..size {
+            if mods[y * size + x] == mods[y * size + x - 1] {
+                run += 1
+            } else {
+                if run >= 5 { total += run - 2 }
+                run = 1
+            }
+        }
+        if run >= 5 { total += run - 2 }
+    }
+    for x in 0..size {
+        let run: u64 = 1
+        for y in 1..size {
+            if mods[y * size + x] == mods[(y - 1) * size + x] {
+                run += 1
+            } else {
+                if run >= 5 { total += run - 2 }
+                run = 1
+            }
+        }
+        if run >= 5 { total += run - 2 }
+    }
+    total
+}
+
+priv fn penalty_r2(mods: Vec<bool>, size: u64) -> u64 {
+    let total: u64 = 0
+    for y in 0..size - 1 {
+        for x in 0..size - 1 {
+            let v = mods[y * size + x]
+            if v == mods[y * size + x + 1] && v == mods[(y + 1) * size + x] && v == mods[(y + 1) * size + x + 1] {
+                total += 3
+            }
+        }
+    }
+    total
+}
+
+priv fn r3_pattern(d0: bool, d1: bool, d2: bool, d3: bool, d4: bool, d5: bool, d6: bool, d7: bool, d8: bool, d9: bool, d10: bool) -> bool {
+    !d1 && d4 && !d5 && d6 && !d9
+        && ((d0 && d2 && d3 && !d7 && !d8 && !d10)
+            || (!d0 && !d2 && !d3 && d7 && d8 && d10))
+}
+
+priv fn r3_h_match(mods: Vec<bool>, size: u64, y: u64, x: u64) -> bool {
+    r3_pattern(
+        mods[y * size + x],
+        mods[y * size + x + 1],
+        mods[y * size + x + 2],
+        mods[y * size + x + 3],
+        mods[y * size + x + 4],
+        mods[y * size + x + 5],
+        mods[y * size + x + 6],
+        mods[y * size + x + 7],
+        mods[y * size + x + 8],
+        mods[y * size + x + 9],
+        mods[y * size + x + 10],
+    )
+}
+
+priv fn r3_v_match(mods: Vec<bool>, size: u64, y: u64, x: u64) -> bool {
+    r3_pattern(
+        mods[y * size + x],
+        mods[(y + 1) * size + x],
+        mods[(y + 2) * size + x],
+        mods[(y + 3) * size + x],
+        mods[(y + 4) * size + x],
+        mods[(y + 5) * size + x],
+        mods[(y + 6) * size + x],
+        mods[(y + 7) * size + x],
+        mods[(y + 8) * size + x],
+        mods[(y + 9) * size + x],
+        mods[(y + 10) * size + x],
+    )
+}
+
+priv fn penalty_r3(mods: Vec<bool>, size: u64) -> u64 {
+    let total: u64 = 0
+    for y in 0..size {
+        let x: u64 = 0
+        while x + 10 < size {
+            if r3_h_match(mods, size, y, x) { total += 40 }
+            if mods[y * size + x + 10] { x += 1 }
+            x += 1
+        }
+    }
+    for x in 0..size {
+        let y: u64 = 0
+        while y + 10 < size {
+            if r3_v_match(mods, size, y, x) { total += 40 }
+            if mods[(y + 10) * size + x] { y += 1 }
+            y += 1
+        }
+    }
+    total
+}
+
+priv fn penalty_r4(mods: Vec<bool>, size: u64) -> u64 {
+    let dark: u64 = 0
+    for m in mods {
+        if m { dark += 1 }
+    }
+    let total = size * size
+    let percent: f64 = dark.to_f64() / total.to_f64()
+    let pct = percent * 100.0
+    let diff = std.f64.abs(pct - 50.0)
+    let k: u64 = (diff / 5.0).to_u64()
+    k * 10
+}
+
+// --- terminal rendering --------------------------------------------------
+
+priv fn push_spaces(mut s: str, n: u64) {
+    for _ in 0..n {
+        s.push(" ")
+    }
+}
+
+priv fn push_glyph(mut s: str, top: bool, bottom: bool) {
+    if top {
+        if bottom { s.push("█") } else { s.push("▀") }
+    } else {
+        if bottom { s.push("▄") } else { s.push(" ") }
+    }
+}
+
+priv fn blank_line(width: u64) -> str {
+    let s = ""
+    push_spaces(mut s, width)
+    s
+}

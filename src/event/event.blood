@@ -1,0 +1,125 @@
+namespace hoot.event
+
+/// One Nostr event (NIP-01). `id` and `sig` are lowercase hex; `tags` is a list of
+/// tag rows, each row a list of strings.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Event {
+    pub id: str = ""
+    pub pubkey: str = ""
+    pub created_at: u64 = 0
+    pub kind: u64 = 0
+    pub tags: Vec<Vec<str>> = []
+    pub content: str = ""
+    pub sig: str = ""
+}
+
+pub enum EventError {
+    BadId,
+    BadSig,
+}
+
+impl std.Show for EventError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadId => s.push("event id does not match its content"),
+            .BadSig => s.push("event signature does not verify"),
+        }
+    }
+}
+
+/// The JSON array NIP-01 hashes to produce an event id:
+/// `[0,"<pubkey>",<created_at>,<kind>,<tags>,"<content>"]`.
+pub fn canonical(ev: Event) -> str {
+    let out = "[0,"
+    out.push(std.json.encode(ev.pubkey))
+    out.push(",")
+    std.text.push_u64(mut out, ev.created_at)
+    out.push(",")
+    std.text.push_u64(mut out, ev.kind)
+    out.push(",[")
+    let first = true
+    for tag in ev.tags {
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(tag))
+    }
+    out.push("],")
+    out.push(std.json.encode(ev.content))
+    out.push("]")
+    out
+}
+
+/// The event id: lowercase hex of the SHA-256 of `canonical(ev)`.
+pub fn compute_id(ev: Event) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(canonical(ev)))
+    std.enc.hex_str(digest)
+}
+
+/// Fill in `id` from the event's own fields.
+pub fn with_id(move ev: Event) -> Event {
+    Event { id: compute_id(ev), ..ev }
+}
+
+/// True when `ev.id` is the id its fields hash to.
+pub fn id_matches(ev: Event) -> bool {
+    ev.id == compute_id(ev)
+}
+
+/// The first value of the first tag whose name is `name`, if any.
+pub fn tag_value(ev: Event, name: str) -> Option<str> {
+    for tag in ev.tags {
+        if tag.len() > 1 && tag[0] == name {
+            return .Some(tag[1].clone())
+        }
+    }
+    .None
+}
+
+/// Every value of every tag named `name`, in order.
+pub fn tag_values(ev: Event, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in ev.tags {
+        if tag.len() > 1 && tag[0] == name {
+            out.push(tag[1].clone())
+        }
+    }
+    out
+}
+
+/// `t` tags for every `#hashtag` in `content` (lowercased, without the `#`).
+pub fn hashtag_tags(content: str) -> Vec<Vec<str>> {
+    let tags: Vec<Vec<str>> = []
+    let seen = std.Set.new<str>()
+    let word = ""
+    let in_tag = false
+    for ch in content.chars() {
+        if ch == '#' {
+            in_tag = true
+            word = ""
+            continue
+        }
+        if in_tag {
+            if is_tag_char(ch) {
+                word.push_char(ch)
+            } else {
+                if word.len() > 0 { push_tag(mut tags, mut seen, word) }
+                in_tag = false
+                word = ""
+            }
+        }
+    }
+    if in_tag && word.len() > 0 { push_tag(mut tags, mut seen, word) }
+    tags
+}
+
+fn is_tag_char(ch: std.text.Char) -> bool {
+    let u: u32 = ch
+    (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || u == 95
+}
+
+fn push_tag(mut tags: Vec<Vec<str>>, mut seen: std.Set<str>, word: str) {
+    let lower = std.text.ascii_lower_str(word)
+    if seen.insert(lower.clone()) {
+        tags.push(["t", lower])
+    }
+}

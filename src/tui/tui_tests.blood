@@ -1,0 +1,123 @@
+namespace hoot.tui
+
+priv fn sample_event(id: str, created_at: u64, content: str) -> hoot.event.Event {
+    hoot.event.Event {
+        id: id.clone()
+        pubkey: "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d"
+        created_at: created_at
+        kind: 1
+        content: content.clone()
+    }
+}
+
+priv fn sample_dm(sender: str, created_at: u64, content: str) -> hoot.nip17.DirectMessage {
+    hoot.nip17.DirectMessage {
+        id: "dm"
+        sender: sender.clone()
+        created_at: created_at
+        content: content.clone()
+        wrap_id: "wrap"
+    }
+}
+
+test "the home screen shows the profile and the menu" {
+    let state = State { name: "hoot", npub: "npub1example", pubkey: "aa" }
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Signed in as hoot")
+    assert app.contains("npub1example")
+    assert app.contains("Post a note")
+    assert app.contains("Direct messages")
+    assert app.contains("q quit")
+}
+
+test "the home screen explains how to store a key when there is none" {
+    let state = State {}
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("No key stored")
+}
+
+test "the feed screen lists posts and marks the selection" {
+    let state = State {
+        screen: .Feed
+        feed: [sample_event("a", 1u64, "first post"), sample_event("b", 2u64, "second post")]
+        feed_selected: 1
+    }
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("first post")
+    assert app.contains("> 3bf0c63f  second post")
+    assert app.contains("feed: global")
+}
+
+test "the dms screen sorts messages newest first" {
+    let state = State {
+        screen: .Dms
+        dms: [sample_dm("aa", 10u64, "older"), sample_dm("bb", 20u64, "newer")]
+    }
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(mut state, mut v) }
+    let text = app.text()
+    let newer_at = text.find("newer") ?? 0u64
+    let older_at = text.find("older") ?? 0u64
+    assert newer_at > 0 && older_at > newer_at
+}
+
+test "the relays screen lists relays" {
+    let state = State { screen: .Relays, relays: ["wss://relay.example"] }
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("wss://relay.example")
+}
+
+test "widget messages navigate and ask for a reload" {
+    let state = State {}
+    let action = update(mut state, .GoFeed)
+    assert state.screen == .Feed
+    assert state.reload == true
+    assert action == .Redraw
+
+    let _ = update(mut state, .ToggleFollowing)
+    assert state.following == true
+    assert state.reload == true
+
+    let _ = update(mut state, .GoHome)
+    assert state.screen == .Home
+    assert update(mut state, .Quit) == .Quit
+}
+
+test "keys move through the feed and back out" {
+    let state = State {
+        screen: .Feed
+        feed: [sample_event("a", 1u64, "one"), sample_event("b", 2u64, "two")]
+        feed_selected: 0
+    }
+    let down = terminal.Event.Key { code: 106u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut state, down, [])
+    assert state.feed_selected == 1
+    let up = terminal.Event.Key { code: 107u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut state, up, [])
+    assert state.feed_selected == 0
+
+    let esc = terminal.Event.Key { code: 27u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut state, esc, [])
+    assert state.screen == .Home
+
+    let quit = terminal.Event.Key { code: 113u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, quit, []) == .Quit
+}
+
+test "the home screen shortcuts open screens" {
+    let state = State {}
+    let feed = terminal.Event.Key { code: 102u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut state, feed, [])
+    assert state.screen == .Feed
+    assert state.reload == true
+
+    let esc = terminal.Event.Key { code: 27u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut state, esc, [])
+    let dms = terminal.Event.Key { code: 100u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut state, dms, [])
+    assert state.screen == .Dms
+}

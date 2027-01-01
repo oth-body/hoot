@@ -1,0 +1,51 @@
+namespace hoot.nip89
+
+test "the handler event carries d, k and platform tags" {
+    let ev = handler_event([1u64, 30023u64], [("web", "https://hoot.example/e/<bech32>")], 1_700_000_000u64)
+    assert ev.kind == 31990
+    assert ev.created_at == 1_700_000_000u64
+    assert ev.tags == [
+        ["d", "hoot"],
+        ["k", "1"],
+        ["k", "30023"],
+        ["web", "https://hoot.example/e/<bech32>"],
+    ]
+}
+
+test "the recommendation event builds the a tag" {
+    let with_both = recommendation_event("aa", "hoot", 1u64, "wss://relay.example", "web", 1u64)
+    assert with_both.kind == 31989
+    assert with_both.tags == [["d", "1"], ["a", "31990:aa:hoot:wss://relay.example:web"]]
+
+    let platform_only = recommendation_event("aa", "hoot", 1u64, "", "ios", 1u64)
+    assert platform_only.tags == [["d", "1"], ["a", "31990:aa:hoot::ios"]]
+
+    let bare = recommendation_event("aa", "hoot", 1u64, "", "", 1u64)
+    assert bare.tags == [["d", "1"], ["a", "31990:aa:hoot"]]
+}
+
+test "the handler filter asks for kind 31990 with a k tag" {
+    assert hoot.relay.filter_json(handler_filter(30023u64)) == "{\"kinds\":[31990],\"#k\":[\"30023\"]}"
+}
+
+test "handlers are parsed from kind 31990 events" {
+    let ev = hoot.event.Event {
+        pubkey: "bb"
+        kind: 31990
+        tags: [
+            ["d", "hoot"],
+            ["k", "1"],
+            ["k", "30023"],
+            ["web", "https://hoot.example/e/<bech32>"],
+            ["alt", "not a platform"],
+            ["client", "hoot"],
+            ["broken", "not-a-url"],
+        ]
+    }
+    let other = hoot.event.Event { pubkey: "cc", kind: 1, tags: [["k", "1"]] }
+    let handlers = parse_handlers([ev, other])
+    assert handlers.len() == 1
+    assert handlers[0].pubkey == "bb"
+    assert handlers[0].supported_kinds == [1u64, 30023u64]
+    assert handlers[0].platforms == [("web", "https://hoot.example/e/<bech32>")]
+}

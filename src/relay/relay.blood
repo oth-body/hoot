@@ -1,0 +1,422 @@
+namespace hoot.relay
+
+/// One NIP-01 subscription filter. Empty lists and `None` fields are omitted when the filter is
+/// serialized to JSON, matching how relays read filters.
+pub struct Filter {
+    pub ids: Vec<str> = []
+    pub authors: Vec<str> = []
+    pub kinds: Vec<u64> = []
+    pub e: Vec<str> = []
+    pub p: Vec<str> = []
+    pub t: Vec<str> = []
+    pub since: Option<u64> = Option.None
+    pub until: Option<u64> = Option.None
+    pub limit: Option<u64> = Option.None
+    /// Extra single-letter tag filters, serialized as `"#<name>": [...]` after `#t`.
+    pub tag_filters: Vec<(str, Vec<str>)> = []
+}
+
+/// One relay message (NIP-01) decoded from a relay's JSON array frame.
+@derive(std.Eq, std.Show)
+pub enum Message {
+    Event { sub_id: str, event: hoot.event.Event },
+    Eose { sub_id: str },
+    Ok { event_id: str, accepted: bool, message: str },
+    Notice { message: str },
+    Closed { sub_id: str, message: str },
+    Auth { challenge: str },
+}
+
+/// Every way talking to a relay can fail.
+pub enum RelayError {
+    /// The URL is not `ws://` or `wss://`.
+    BadUrl { url: str },
+    /// The frame is not valid JSON.
+    BadJson,
+    /// Valid JSON, but not an array.
+    NotArray,
+    /// An array whose elements have the wrong types or count.
+    BadShape,
+    /// A JSON array whose first element is not a string.
+    BadType,
+    /// A JSON array with a string tag not recognized as a NIP-01 message type.
+    UnknownType { kind: str },
+    /// `["EVENT", ..]` whose third element is not an event object.
+    BadEvent,
+    /// The transport could not connect.
+    Connect { why: str },
+    /// A write to the transport failed.
+    Send { why: str },
+    /// A read from the transport failed.
+    Read { why: str },
+}
+
+impl std.Show for RelayError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadUrl { url } => { s.push("not a websocket url: "); s.push(url) },
+            .BadJson => s.push("relay frame is not valid JSON"),
+            .NotArray => s.push("relay frame is not a JSON array"),
+            .BadShape => s.push("relay frame array has the wrong shape"),
+            .BadType => s.push("relay frame array does not start with a string"),
+            .UnknownType { kind } => { s.push("unknown relay message type: "); s.push(kind) },
+            .BadEvent => s.push("relay EVENT frame carries a malformed event"),
+            .Connect { why } => { s.push("connect failed: "); s.push(why) },
+            .Send { why } => { s.push("send failed: "); s.push(why) },
+            .Read { why } => { s.push("read failed: "); s.push(why) },
+        }
+    }
+}
+
+/// One live WebSocket connection to a relay.
+pub struct Relay {
+    priv conn: http.WsConn,
+}
+
+/// The bounded timeout used for a live relay connection's dial and send, in milliseconds.
+priv const RELAY_IO_TIMEOUT_MS: u64 = 10_000
+
+/// Parses a relay's JSON array frame into a `Message`.
+pub fn parse_message(text: str) -> Message fails { RelayError } {
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail RelayError.BadJson,
+    }
+    if kind != std.json.Kind.Array { fail RelayError.NotArray }
+    let tag: str = try {
+        c.index(0u64)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail RelayError.BadType,
+    }
+    if tag == "EVENT" {
+        let sub_id: str = try {
+            c.index(1u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        let ev: hoot.event.Event = try {
+            c.index(2u64)?.decode<hoot.event.Event>()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadEvent,
+        }
+        Message.Event { sub_id, event: ev }
+    } else if tag == "EOSE" {
+        let sub_id: str = try {
+            c.index(1u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        Message.Eose { sub_id }
+    } else if tag == "OK" {
+        let event_id: str = try {
+            c.index(1u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        let accepted: bool = try {
+            c.index(2u64)?.as_bool()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        let message: str = try {
+            c.index(3u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        Message.Ok { event_id, accepted, message }
+    } else if tag == "NOTICE" {
+        let message: str = try {
+            c.index(1u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        Message.Notice { message }
+    } else if tag == "CLOSED" {
+        let sub_id: str = try {
+            c.index(1u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        let message: str = try {
+            c.index(2u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        Message.Closed { sub_id, message }
+    } else if tag == "AUTH" {
+        let challenge: str = try {
+            c.index(1u64)?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail RelayError.BadShape,
+        }
+        Message.Auth { challenge }
+    } else {
+        fail RelayError.UnknownType { kind: tag }
+    }
+}
+
+/// Serializes `f` as a NIP-01 filter object, omitting empty lists and `None` fields.
+pub fn filter_json(f: Filter) -> str {
+    let parts: Vec<str> = []
+    if f.ids.len() > 0u64 {
+        let s = "\"ids\":"
+        s.push(std.json.encode(f.ids))
+        parts.push(s)
+    }
+    if f.authors.len() > 0u64 {
+        let s = "\"authors\":"
+        s.push(std.json.encode(f.authors))
+        parts.push(s)
+    }
+    if f.kinds.len() > 0u64 {
+        let s = "\"kinds\":"
+        s.push(std.json.encode(f.kinds))
+        parts.push(s)
+    }
+    if f.e.len() > 0u64 {
+        let s = "\"#e\":"
+        s.push(std.json.encode(f.e))
+        parts.push(s)
+    }
+    if f.p.len() > 0u64 {
+        let s = "\"#p\":"
+        s.push(std.json.encode(f.p))
+        parts.push(s)
+    }
+    if f.t.len() > 0u64 {
+        let s = "\"#t\":"
+        s.push(std.json.encode(f.t))
+        parts.push(s)
+    }
+    for entry in f.tag_filters {
+        let s = "\"#"
+        s.push(entry.0.clone())
+        s.push("\":")
+        s.push(std.json.encode(entry.1))
+        parts.push(s)
+    }
+    match f.since {
+        .Some(v) => {
+            let s = "\"since\":"
+            std.text.push_u64(mut s, v)
+            parts.push(s)
+        },
+        .None => (),
+    }
+    match f.until {
+        .Some(v) => {
+            let s = "\"until\":"
+            std.text.push_u64(mut s, v)
+            parts.push(s)
+        },
+        .None => (),
+    }
+    match f.limit {
+        .Some(v) => {
+            let s = "\"limit\":"
+            std.text.push_u64(mut s, v)
+            parts.push(s)
+        },
+        .None => (),
+    }
+    let out = "{"
+    out.push(std.text.join(parts, ","))
+    out.push("}")
+    out
+}
+
+/// The `["REQ","<sub>",{filter},...]` subscription request for `filters`.
+pub fn req_json(sub_id: str, filters: Vec<Filter>) -> str {
+    let out = "[\"REQ\","
+    out.push(std.json.encode(sub_id))
+    for f in filters {
+        out.push(",")
+        out.push(filter_json(f))
+    }
+    out.push("]")
+    out
+}
+
+/// The `["CLOSE","<sub>"]` subscription close message.
+pub fn close_json(sub_id: str) -> str {
+    let out = "[\"CLOSE\","
+    out.push(std.json.encode(sub_id))
+    out.push("]")
+    out
+}
+
+/// The `["EVENT",{...}]` publish message for `ev`.
+pub fn event_json(ev: hoot.event.Event) -> str {
+    let out = "[\"EVENT\","
+    out.push(std.json.encode(ev))
+    out.push("]")
+    out
+}
+
+/// A short random lowercase-hex subscription id.
+pub fn random_sub_id() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(8u64) catch {
+        std.os.Errno { .. } => [],
+    }
+    std.enc.hex_str(raw)
+}
+
+/// Opens a live connection to `url` (`ws://` or `wss://`), rejecting anything else.
+pub fn connect(url: str) -> Relay
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { RelayError } {
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        fail RelayError.BadUrl { url: url.clone() }
+    }
+    let cfg: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: RELAY_IO_TIMEOUT_MS,
+    }
+    let conn: http.WsConn = try {
+        http.WsConn.connect(url, [], Option.None, cfg)?
+    } catch {
+        err => fail RelayError.Connect { why: std.text.show(err) },
+    }
+    Relay { conn }
+}
+
+/// Sends `text` over `r`.
+pub fn send(mut r: Relay, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { RelayError } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), RELAY_IO_TIMEOUT_MS)
+    try {
+        r.conn.send_text(text, dl)?
+    } catch {
+        err => fail RelayError.Send { why: std.text.show(err) },
+    }
+}
+
+/// The next relay message before `timeout_ms` elapses, or `.None` on timeout or close.
+/// Ping/Pong frames are answered and skipped internally by the WebSocket client.
+pub fn next_message(mut r: Relay, timeout_ms: u64) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { RelayError } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let ev: Option<http.WsEvent> = try {
+            r.conn.next_event(dl)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => return Option.None,
+            err => fail RelayError.Read { why: std.text.show(err) },
+        }
+        match ev {
+            Option.None => return Option.None,
+            Option.Some(http.WsEvent.Message(http.WsMessage.Text(txt))) => return Option.Some(parse_message(txt)?),
+            Option.Some(http.WsEvent.Closed(_)) => return Option.None,
+            _ => (),
+        }
+    }
+}
+
+/// Closes `r` gracefully, bounded by a short timeout.
+pub fn close(move r: Relay)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Relay { conn } = move r
+    http.WsConn.close(move conn, http.WsClose.normal(), 2000u64)
+}
+
+priv struct QueryJob {
+    url: str,
+    req: str,
+    timeout_ms: u64,
+}
+
+priv struct PublishJob {
+    url: str,
+    payload: str,
+    timeout_ms: u64,
+}
+
+priv fn query_one(job: QueryJob) -> Vec<hoot.event.Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    try {
+        let r: Relay = connect(job.url)?
+        defer close(move r)
+        send(mut r, job.req)?
+        let out: Vec<hoot.event.Event> = []
+        loop {
+            match next_message(mut r, job.timeout_ms)? {
+                Option.None => break,
+                Option.Some(message) => match message {
+                    Message.Event { event, .. } => out.push(event),
+                    Message.Eose { .. } => break,
+                    _ => (),
+                },
+            }
+        }
+        out
+    } catch {
+        _ => [],
+    }
+}
+
+priv fn publish_one(job: PublishJob) -> (str, bool, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let url: str = job.url.clone()
+    try {
+        let r: Relay = connect(job.url)?
+        defer close(move r)
+        send(mut r, job.payload)?
+        loop {
+            match next_message(mut r, job.timeout_ms)? {
+                Option.None => break,
+                Option.Some(Message.Ok { accepted, message, .. }) => return (url, accepted, message),
+                Option.Some(_) => (),
+            }
+        }
+        (url, false, "no OK received")
+    } catch {
+        RelayError.Connect { why } => {
+            let msg = "connect failed: "
+            msg.push(why)
+            (url, false, msg)
+        },
+        _ => (url, false, "relay error"),
+    }
+}
+
+/// Queries every relay in parallel with a single REQ carrying `filters`, collecting events until
+/// each subscription reaches `EOSE` or `timeout_ms`, and returns them de-duplicated by event id in
+/// first-seen order. A relay that fails to connect or errors is skipped.
+pub fn query(relays: Vec<str>, filters: Vec<Filter>, timeout_ms: u64) -> Vec<hoot.event.Event>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let sub_id: str = random_sub_id()
+    let req: str = req_json(sub_id, filters)
+    let jobs: Vec<QueryJob> = []
+    for url in relays {
+        jobs.push(QueryJob { url: url.clone(), req: req.clone(), timeout_ms })
+    }
+    let batches: Vec<Vec<hoot.event.Event>> = std.tasks.par_map(jobs.view_of(), { job => query_one(job) })
+    let out: Vec<hoot.event.Event> = []
+    let seen = std.Set.new<str>()
+    for batch in move batches {
+        for ev in move batch {
+            if seen.insert(ev.id.clone()) {
+                out.push(move ev)
+            }
+        }
+    }
+    out
+}
+
+/// Publishes `event` to every relay in parallel, waiting for each one's `OK`, and returns
+/// `(relay_url, accepted, message)` per relay in input order. A relay that fails to connect yields
+/// `(url, false, "connect failed: ...")`.
+pub fn publish(relays: Vec<str>, event: hoot.event.Event, timeout_ms: u64) -> Vec<(str, bool, str)>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let payload: str = event_json(event)
+    let jobs: Vec<PublishJob> = []
+    for url in relays {
+        jobs.push(PublishJob { url: url.clone(), payload: payload.clone(), timeout_ms })
+    }
+    std.tasks.par_map(jobs.view_of(), { job => publish_one(job) })
+}

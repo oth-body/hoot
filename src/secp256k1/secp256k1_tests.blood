@@ -1,0 +1,307 @@
+namespace hoot.secp256k1
+
+/// Hex-decoded bytes (lowercase accepted); empty on malformed input.
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+/// A 64-byte zero buffer.
+priv fn zero64s() -> [u8; 64] {
+    [0u8; 64]
+}
+
+/// A 32-byte zero buffer.
+priv fn zero32() -> [u8; 32] {
+    [0u8; 32]
+}
+
+/// The little known seckey 1.
+priv fn one32() -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[31] = 1u8
+    out
+}
+
+/// A 32-byte test message.
+priv fn msg_a() -> [u8; 32] {
+    hex32s("686f6f742074657374206d657373616765206120202020202020202020202020")
+}
+
+/// A second 32-byte test message.
+priv fn msg_b() -> [u8; 32] {
+    hex32s("0112233445566778899aabbccddeeff0112233445566778899aabbccddeeff00")
+}
+
+/// Fixed 32-byte array from a 64-character hex string; all zeros when the
+/// input is not exactly 32 bytes.
+priv fn hex32s(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let v = hex_bytes(s)
+    if v.len() != 32 { return out }
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+/// Fixed 64-byte array from a 128-character hex string; all zeros when the
+/// input is not exactly 64 bytes.
+priv fn hex64s(s: str) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let v = hex_bytes(s)
+    if v.len() != 64 { return out }
+    for i in 0..64 { out[i] = v[i] }
+    out
+}
+
+/// A copy of `sig` with its 32 s-bytes replaced by `s`.
+priv fn sig_with_s(sig: [u8; 64], s: [u8; 32]) -> [u8; 64] {
+    let out: [u8; 64] = sig
+    for i in 0..32 { out[32 + i] = s[i] }
+    out
+}
+
+/// A copy of `msg` with the byte at `at` flipped.
+priv fn flipped(msg: [u8; 32], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = msg
+    out[at] = out[at] ^ 0xffu8
+    out
+}
+
+/// The official BIP-340 secret key 1 (vector index 1).
+priv fn sk1() -> [u8; 32] {
+    hex32s("b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfef")
+}
+
+/// `pubkey_from_seckey` as a plain Result so tests can match on the error.
+priv fn pk_res(sk: [u8]) -> Result<[u8; 32], SecpError> {
+    try pubkey_from_seckey(sk)
+}
+
+/// `schnorr_sign` as a plain Result so tests can match on the error.
+priv fn sign_res(sk: [u8], msg: [u8], aux: [u8]) -> Result<[u8; 64], SecpError> {
+    try schnorr_sign(sk, msg, aux)
+}
+
+/// `ecdh_x` as a plain Result so tests can match on the error.
+priv fn ecdh_res(sk: [u8], peer_pk: [u8]) -> Result<[u8; 32], SecpError> {
+    try ecdh_x(sk, peer_pk)
+}
+
+test "bip340 official sign vectors reproduce the published signatures" {
+    let rows = bip340_rows()
+    // 0: sk = 3, zero aux, zero msg
+    let s0 = match try schnorr_sign(hex32s(rows[0].sk), hex_bytes(rows[0].msg), hex32s(rows[0].aux)) {
+        .Ok(s) => s,
+        .Err(_) => zero64s(),
+    }
+    assert std.enc.hex_str(s0) == std.text.ascii_lower_str(rows[0].sig)
+    // 1: B7E1 sk, aux 0x01
+    let s1 = match try schnorr_sign(hex32s(rows[1].sk), hex_bytes(rows[1].msg), hex32s(rows[1].aux)) {
+        .Ok(s) => s,
+        .Err(_) => zero64s(),
+    }
+    assert std.enc.hex_str(s1) == std.text.ascii_lower_str(rows[1].sig)
+    // 2: C90F sk, aux C87A...
+    let s2 = match try schnorr_sign(hex32s(rows[2].sk), hex_bytes(rows[2].msg), hex32s(rows[2].aux)) {
+        .Ok(s) => s,
+        .Err(_) => zero64s(),
+    }
+    assert std.enc.hex_str(s2) == std.text.ascii_lower_str(rows[2].sig)
+    // 3: all-FF msg and aux
+    let s3 = match try schnorr_sign(hex32s(rows[3].sk), hex_bytes(rows[3].msg), hex32s(rows[3].aux)) {
+        .Ok(s) => s,
+        .Err(_) => zero64s(),
+    }
+    assert std.enc.hex_str(s3) == std.text.ascii_lower_str(rows[3].sig)
+}
+
+/// Messages that are not 32 bytes are rejected at sign time.
+priv fn assert_short_msg_rejected() {
+    for row in bip340_rows() {
+        if row.sk.len() == 64 && row.aux.len() == 64 && row.msg.len() != 64 {
+            assert sign_res(hex32s(row.sk), hex_bytes(row.msg), hex32s(row.aux)) is .Err(.BadMessage)
+        }
+    }
+}
+
+test "bip340 rows with a message other than 32 bytes fail with BadMessage" {
+    assert_short_msg_rejected()
+}
+
+test "bip340 official verify rows, one assert per row" {
+    let rows = bip340_rows()
+    // 0: sk 3, zero msg, TRUE
+    assert schnorr_verify(hex_bytes(rows[0].pk), hex_bytes(rows[0].msg), hex_bytes(rows[0].sig))
+    // 1: B7E1 sk, TRUE
+    assert schnorr_verify(hex_bytes(rows[1].pk), hex_bytes(rows[1].msg), hex_bytes(rows[1].sig))
+    // 2: TRUE
+    assert schnorr_verify(hex_bytes(rows[2].pk), hex_bytes(rows[2].msg), hex_bytes(rows[2].sig))
+    // 3: all-FF msg, TRUE
+    assert schnorr_verify(hex_bytes(rows[3].pk), hex_bytes(rows[3].msg), hex_bytes(rows[3].sig))
+    // 4: verify-only TRUE
+    assert schnorr_verify(hex_bytes(rows[4].pk), hex_bytes(rows[4].msg), hex_bytes(rows[4].sig))
+    // 5: pubkey not on the curve
+    assert !schnorr_verify(hex_bytes(rows[5].pk), hex_bytes(rows[5].msg), hex_bytes(rows[5].sig))
+    // 6: has_even_y(R) is false
+    assert !schnorr_verify(hex_bytes(rows[6].pk), hex_bytes(rows[6].msg), hex_bytes(rows[6].sig))
+    // 7: negated message
+    assert !schnorr_verify(hex_bytes(rows[7].pk), hex_bytes(rows[7].msg), hex_bytes(rows[7].sig))
+    // 8: negated s
+    assert !schnorr_verify(hex_bytes(rows[8].pk), hex_bytes(rows[8].msg), hex_bytes(rows[8].sig))
+    // 9: R infinite, x(inf) as 0
+    assert !schnorr_verify(hex_bytes(rows[9].pk), hex_bytes(rows[9].msg), hex_bytes(rows[9].sig))
+    // 10: R infinite, x(inf) as 1
+    assert !schnorr_verify(hex_bytes(rows[10].pk), hex_bytes(rows[10].msg), hex_bytes(rows[10].sig))
+    // 11: r not an x coordinate on the curve
+    assert !schnorr_verify(hex_bytes(rows[11].pk), hex_bytes(rows[11].msg), hex_bytes(rows[11].sig))
+    // 12: r equal to the field size
+    assert !schnorr_verify(hex_bytes(rows[12].pk), hex_bytes(rows[12].msg), hex_bytes(rows[12].sig))
+    // 13: s equal to the curve order
+    assert !schnorr_verify(hex_bytes(rows[13].pk), hex_bytes(rows[13].msg), hex_bytes(rows[13].sig))
+    // 14: public key exceeds the field size
+    assert !schnorr_verify(hex_bytes(rows[14].pk), hex_bytes(rows[14].msg), hex_bytes(rows[14].sig))
+    // 15-18: non-32-byte messages are false by contract
+    assert !schnorr_verify(hex_bytes(rows[15].pk), hex_bytes(rows[15].msg), hex_bytes(rows[15].sig))
+    assert !schnorr_verify(hex_bytes(rows[16].pk), hex_bytes(rows[16].msg), hex_bytes(rows[16].sig))
+    assert !schnorr_verify(hex_bytes(rows[17].pk), hex_bytes(rows[17].msg), hex_bytes(rows[17].sig))
+    assert !schnorr_verify(hex_bytes(rows[18].pk), hex_bytes(rows[18].msg), hex_bytes(rows[18].sig))
+}
+
+test "python reference vectors sign identically" {
+    for v in python_sign_rows() {
+        let sig = match try schnorr_sign(hex32s(v.sk), hex32s(v.msg), hex32s(v.aux)) {
+            .Ok(s) => s,
+            .Err(_) => zero64s(),
+        }
+        assert std.enc.hex_str(sig) == std.text.ascii_lower_str(v.sig)
+    }
+}
+
+test "python reference vectors verify and derive the published public keys" {
+    for v in python_sign_rows() {
+        let verdict = if schnorr_verify(hex32s(v.pk), hex32s(v.msg), hex64s(v.sig)) { "ok" } else { v.name.clone() }
+        assert verdict == "ok"
+    }
+    for v in python_sign_rows() {
+        let pk = match try pubkey_from_seckey(hex32s(v.sk)) {
+            .Ok(p) => p,
+            .Err(_) => zero32(),
+        }
+        assert std.enc.hex_str(pk) == std.text.ascii_lower_str(v.pk)
+    }
+}
+
+test "python reference ecdh x coordinates match" {
+    for v in python_ecdh_rows() {
+        let x = match try ecdh_x(hex32s(v.sk), hex32s(v.peer_pk)) {
+            .Ok(x) => x,
+            .Err(_) => zero32(),
+        }
+        assert std.enc.hex_str(x) == std.text.ascii_lower_str(v.shared_x)
+    }
+}
+
+test "ecdh is symmetric" {
+    // x-only public keys of sk = 1 and sk = 2; both sides see the same x.
+    let pk1 = pubkey_from_seckey(one32())?
+    let pk2 = pubkey_from_seckey(hex32s("0000000000000000000000000000000000000000000000000000000000000002"))?
+    let a = ecdh_x(one32(), pk2)?
+    let b = ecdh_x(hex32s("0000000000000000000000000000000000000000000000000000000000000002"), pk1)?
+    assert a == b
+}
+
+test "secret keys 0, n and n+1 are all rejected" {
+    let zero = zero32()
+    let n_bytes = hex32s("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+    let n_plus_1 = hex32s("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364142")
+    assert !seckey_is_valid(zero)
+    assert !seckey_is_valid(n_bytes)
+    assert !seckey_is_valid(n_plus_1)
+    assert pk_res(zero) is .Err(.BadSecretKey)
+    assert pk_res(n_bytes) is .Err(.BadSecretKey)
+    assert pk_res(n_plus_1) is .Err(.BadSecretKey)
+    assert sign_res(zero, msg_a(), zero32()) is .Err(.BadSecretKey)
+    assert sign_res(n_bytes, msg_a(), zero32()) is .Err(.BadSecretKey)
+    assert sign_res(n_plus_1, msg_a(), zero32()) is .Err(.BadSecretKey)
+    assert seckey_is_valid(one32())
+    // n-1 is the largest valid secret key.
+    assert seckey_is_valid(hex32s("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140"))
+}
+
+test "wrong length inputs are rejected" {
+    let short = hex_bytes("00")
+    let longer = hex_bytes("00ff")
+    assert !seckey_is_valid(short)
+    assert pk_res(short) is .Err(.BadSecretKey)
+    assert pk_res(longer) is .Err(.BadSecretKey)
+    assert sign_res(short, msg_a(), zero32()) is .Err(.BadSecretKey)
+    // Messages and aux must be exactly 32 bytes too.
+    assert sign_res(one32(), hex_bytes("beef"), zero32()) is .Err(.BadMessage)
+    assert sign_res(one32(), msg_a(), hex_bytes("beef")) is .Err(.BadMessage)
+    // Verification short-circuits to false on bad lengths.
+    assert !schnorr_verify(hex_bytes("00"), msg_a(), zero64s())
+    assert !schnorr_verify(msg_a(), msg_b(), hex_bytes("00"))
+    // ECDH with a short peer key fails.
+    assert ecdh_res(one32(), short) is .Err(.BadPublicKey)
+    assert ecdh_res(short, one32()) is .Err(.BadSecretKey)
+}
+
+test "public keys that are not curve points are rejected" {
+    // x = 5 and x = p-1 are not on the curve; p itself is out of the field.
+    let bad5 = hex32s("0000000000000000000000000000000000000000000000000000000000000005")
+    let bad_pm1 = hex32s("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2e")
+    let bad_p = hex32s("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
+    assert !pubkey_is_valid(bad5)
+    assert !pubkey_is_valid(bad_pm1)
+    assert !pubkey_is_valid(bad_p)
+    assert ecdh_res(one32(), bad5) is .Err(.BadPublicKey)
+    assert ecdh_res(one32(), bad_pm1) is .Err(.BadPublicKey)
+    assert ecdh_res(one32(), bad_p) is .Err(.BadPublicKey)
+    // x = 1 is on the curve.
+    assert pubkey_is_valid(one32())
+    // Fails verify rather than trapping.
+    assert !schnorr_verify(bad5, msg_a(), zero64s())
+}
+
+test "signatures with out-of-range r or s are rejected" {
+    let sig = schnorr_sign(sk1(), msg_a(), zero32())?
+    let n_bytes = hex32s("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+    let p_bytes = hex32s("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
+    let pk = pubkey_from_seckey(sk1())?
+    assert !schnorr_verify(pk, msg_a(), sig_with_s(sig, n_bytes))
+    assert !schnorr_verify(pk, msg_a(), sig_with_s(sig, p_bytes))
+    // An all-zero signature never verifies.
+    assert !schnorr_verify(pk, msg_a(), zero64s())
+}
+
+test "a tampered message un-verifies" {
+    let sig = schnorr_sign(sk1(), msg_a(), zero32())?
+    let pk = pubkey_from_seckey(sk1())?
+    assert schnorr_verify(pk, msg_a(), sig)
+    assert !schnorr_verify(pk, flipped(msg_a(), 0), sig)
+    assert !schnorr_verify(pk, msg_a(), flipped2(sig, 63))
+}
+
+priv fn flipped2(sig: [u8; 64], at: u64) -> [u8; 64] {
+    let out: [u8; 64] = sig
+    out[at] = out[at] ^ 0x01u8
+    out
+}
+
+test "signing twice with zero aux is deterministic" {
+    let s1 = sign_res(sk1(), msg_a(), zero32())?
+    let s2 = sign_res(sk1(), msg_a(), zero32())?
+    assert s1 == s2
+    let s3 = sign_res(sk1(), msg_a(), hex32s("5656565656565656565656565656565656565656565656565656565656565656"))?
+    assert s1 != s3
+    assert schnorr_verify(pubkey_from_seckey(sk1())?, msg_a(), s1)
+    assert schnorr_verify(pubkey_from_seckey(sk1())?, msg_a(), s3)
+}
+
+test "sign and verify round-trip on several keys" {
+    for i in 1..6 {
+        let sk = one32()
+        sk[31] = i.to_u8()
+        let sig = schnorr_sign(sk, msg_b(), zero32())?
+        assert schnorr_verify(pubkey_from_seckey(sk)?, msg_b(), sig)
+    }
+}

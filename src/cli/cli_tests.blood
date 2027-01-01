@@ -1,0 +1,177 @@
+namespace hoot.cli
+
+test "no arguments gives defaults and any false" {
+    let a = parse(["hoot"])?
+    assert a.message == Option.None
+    assert a.key == Option.None
+    assert a.store == false
+    assert a.relays == Option.None
+    assert a.list == false
+    assert a.profile == false
+    assert a.update == Option.None
+    assert a.set.len() == 0
+    assert a.dms == false
+    assert a.dm == Option.None
+    assert a.replies == Option.None
+    assert a.version == false
+    assert a.npub == false
+    assert a.nwc == Option.None
+    assert a.tip == Option.None
+    assert a.zap == Option.None
+    assert a.event == Option.None
+    assert a.comment == Option.None
+    assert a.user == Option.None
+    assert a.register_handler == Option.None
+    assert a.platform == Option.Some("web")
+    assert a.url_template == Option.None
+    assert a.recommend == Option.None
+    assert a.find_handlers == Option.None
+    assert a.help == false
+    assert a.any == false
+}
+
+test "string flags parse in every spelling and value form" {
+    let a = parse(["hoot", "-m", "one", "--m", "two", "-m=three", "--m=four"])?
+    assert a.message == Option.Some("four")
+    let b = parse(["hoot", "-k", "nsec", "--k=nsec2"])?
+    assert b.key == Option.Some("nsec2")
+    let c = parse(["hoot", "-u", "{}", "--url-template", "https://x/e/<id>"])?
+    assert c.update == Option.Some("{}")
+    assert c.url_template == Option.Some("https://x/e/<id>")
+    let d = parse(["hoot", "-dm", "npub1", "-replies=id", "--event", "note1", "-comment=hi", "-user", "alice@x"])?
+    assert d.dm == Option.Some("npub1")
+    assert d.replies == Option.Some("id")
+    assert d.event == Option.Some("note1")
+    assert d.comment == Option.Some("hi")
+    assert d.user == Option.Some("alice@x")
+    let e = parse(["hoot", "-nwc", "nostr+walletconnect://x", "-register-handler", "1,2", "--recommend=pk:d:1"])?
+    assert e.nwc == Option.Some("nostr+walletconnect://x")
+    assert e.register_handler == Option.Some("1,2")
+    assert e.recommend == Option.Some("pk:d:1")
+}
+
+test "boolean flags take no value and honour -flag=false" {
+    let a = parse(["hoot", "-s", "--l", "-p", "--dms", "-version", "--npub", "-h"])?
+    assert a.store == true
+    assert a.list == true
+    assert a.profile == true
+    assert a.dms == true
+    assert a.version == true
+    assert a.npub == true
+    assert a.help == true
+    assert a.any == true
+    let b = parse(["hoot", "-s=false", "--npub=true", "--help=false"])?
+    assert b.store == false
+    assert b.npub == true
+    assert b.help == false
+}
+
+test "-set is repeatable and keeps order" {
+    let a = parse(["hoot", "-set", "name=Alice", "-set", "about=hi", "--set=age=30"])?
+    assert a.set == ["name=Alice", "about=hi", "age=30"]
+}
+
+test "numeric flags parse unsigned integers" {
+    let a = parse(["hoot", "-tip", "42", "--zap=7", "-find-handlers", "3"])?
+    assert a.tip == Option.Some(42)
+    assert a.zap == Option.Some(7)
+    assert a.find_handlers == Option.Some(3)
+}
+
+test "numeric flags reject negative and non-numeric values" {
+    let neg = match (try parse(["hoot", "-tip", "-5"])) {
+        .Ok(_) => false,
+        .Err(.BadNumber) => true,
+        .Err(_) => false,
+    }
+    assert neg
+    let text = match (try parse(["hoot", "--zap=abc"])) {
+        .Ok(_) => false,
+        .Err(.BadNumber) => true,
+        .Err(_) => false,
+    }
+    assert text
+    let big = match (try parse(["hoot", "-find-handlers", "99999999999999999999999999"])) {
+        .Ok(_) => false,
+        .Err(.BadNumber) => true,
+        .Err(_) => false,
+    }
+    assert big
+}
+
+test "unknown flag fails" {
+    let r = match (try parse(["hoot", "-bogus"])) {
+        .Ok(_) => false,
+        .Err(.UnknownFlag) => true,
+        .Err(_) => false,
+    }
+    assert r
+    let rr = match (try parse(["hoot", "--also-bogus"])) {
+        .Ok(_) => false,
+        .Err(.UnknownFlag) => true,
+        .Err(_) => false,
+    }
+    assert rr
+}
+
+test "value flag with no value fails" {
+    let r = match (try parse(["hoot", "-m"])) {
+        .Ok(_) => false,
+        .Err(.MissingValue) => true,
+        .Err(_) => false,
+    }
+    assert r
+    let rr = match (try parse(["hoot", "--tip"])) {
+        .Ok(_) => false,
+        .Err(.MissingValue) => true,
+        .Err(_) => false,
+    }
+    assert rr
+}
+
+test "a positional operand sets any and stops flag parsing" {
+    let a = parse(["hoot", "-m", "hi", "operand", "-s"])?
+    assert a.message == Option.Some("hi")
+    assert a.any == true
+    assert a.store == false
+    let b = parse(["hoot", "--", "-m", "hi"])?
+    assert b.any == true
+    assert b.message == Option.None
+}
+
+test "relay_override splits trims and drops empties" {
+    let a = Args { relays: Option.Some("a, b ,,c") }
+    assert relay_override(a) == Option.Some(["a", "b", "c"])
+    let b = Args {}
+    assert relay_override(b) == Option.None
+}
+
+test "usage mentions every flag name" {
+    let u = usage()
+    assert u.contains("-m")
+    assert u.contains("-k")
+    assert u.contains("-s")
+    assert u.contains("-r")
+    assert u.contains("-l")
+    assert u.contains("-p")
+    assert u.contains("-u")
+    assert u.contains("-set")
+    assert u.contains("-dms")
+    assert u.contains("-dm")
+    assert u.contains("-replies")
+    assert u.contains("-version")
+    assert u.contains("-npub")
+    assert u.contains("-nwc")
+    assert u.contains("-tip")
+    assert u.contains("-zap")
+    assert u.contains("-event")
+    assert u.contains("-comment")
+    assert u.contains("-user")
+    assert u.contains("-register-handler")
+    assert u.contains("-platform")
+    assert u.contains("-url-template")
+    assert u.contains("-recommend")
+    assert u.contains("-find-handlers")
+    assert u.contains("--help")
+    assert u.contains("-h")
+}

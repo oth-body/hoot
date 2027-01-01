@@ -1,0 +1,355 @@
+namespace hoot.secp256k1
+
+/// secp256k1 in pure Blood: field and group arithmetic on `std.bigint`, BIP-340
+/// Schnorr signatures and x-only ECDH for NIP-44/NIP-04.
+///
+/// Public keys are the 32-byte x-only BIP-340 form, signatures are
+/// `r || s` with `r` the 32-byte x coordinate of a nonce point and `s` a
+/// group-order scalar. `msg` and `aux` are exactly 32 bytes; `aux` is the
+/// optional extra randomness (all-zero `aux` is valid and deterministic).
+/// This is pre-alpha, unaudited code.
+pub enum SecpError {
+    BadSecretKey,
+    BadPublicKey,
+    BadSignature,
+    BadMessage,
+}
+
+impl std.Show for SecpError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadSecretKey => s.push("secret key must be 32 bytes in [1, n-1]"),
+            .BadPublicKey => s.push("public key is not a valid x-only secp256k1 point"),
+            .BadSignature => s.push("signature does not verify"),
+            .BadMessage => s.push("message and aux input must be exactly 32 bytes"),
+        }
+    }
+}
+
+/// Field prime p.
+const P_HEX: str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"
+/// Group order n.
+const N_HEX: str = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+/// Generator x coordinate.
+const GX_HEX: str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+/// Generator y coordinate.
+const GY_HEX: str = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"
+
+priv fn prime() -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(P_HEX, 16) ?? std.bigint.BigInt.zero()
+}
+
+priv fn order() -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(N_HEX, 16) ?? std.bigint.BigInt.zero()
+}
+
+priv fn gen_x() -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(GX_HEX, 16) ?? std.bigint.BigInt.zero()
+}
+
+priv fn gen_y() -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(GY_HEX, 16) ?? std.bigint.BigInt.zero()
+}
+
+/// True when `x` is an odd BigInt.
+priv fn is_odd(x: std.bigint.BigInt) -> bool {
+    !std.bigint.BigInt.bit_and(x, std.bigint.BigInt.one()).is_zero()
+}
+
+/// a + b mod p, for a, b in [0, p).
+priv fn fadd(a: std.bigint.BigInt, b: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    let s = std.bigint.BigInt.add(a, b)
+    if s >= p { std.bigint.BigInt.sub(s, p) } else { s }
+}
+
+/// a - b mod p, for a, b in [0, p).
+priv fn fsub(a: std.bigint.BigInt, b: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    let d = std.bigint.BigInt.sub(a, b)
+    if d.is_neg() { std.bigint.BigInt.add(d, p) } else { d }
+}
+
+/// 2a mod p.
+priv fn fdouble(a: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    fadd(a, a, p)
+}
+
+/// a * b mod p, for a, b in [0, p).
+priv fn fmul(a: std.bigint.BigInt, b: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    std.bigint.BigInt.rem(std.bigint.BigInt.mul(a, b), p) ?? std.bigint.BigInt.zero()
+}
+
+/// a * a mod p.
+priv fn fsqr(a: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    fmul(a, a, p)
+}
+
+/// base^exp mod p (exp >= 0) by square and multiply.
+priv fn fpow(base: std.bigint.BigInt, exp: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    loop (e: std.bigint.BigInt = exp.clone(), b: std.bigint.BigInt = base.clone(), r: std.bigint.BigInt = std.bigint.BigInt.one()) {
+        if e.is_zero() { return r }
+        let e2 = std.bigint.BigInt.shr(e, 1)
+        let b2 = fmul(b, b, p)
+        if is_odd(e) {
+            continue(e2, b2, fmul(r, b, p))
+        }
+        continue(e2, b2, r)
+    }
+}
+
+/// Modular inverse a^-1 mod p for prime p (Fermat: a^(p-2)).
+priv fn finv(a: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    fpow(a, std.bigint.BigInt.sub(p, std.bigint.BigInt.from_u64(2)), p)
+}
+
+/// A non-negative BigInt from big-endian bytes.
+priv fn int_from_bytes(bs: [u8]) -> std.bigint.BigInt {
+    let x = std.bigint.BigInt.zero()
+    for b in bs {
+        x = std.bigint.BigInt.add(std.bigint.BigInt.mul(x, std.bigint.BigInt.from_u64(256)), std.bigint.BigInt.from_u64(b.to_u64()))
+    }
+    x
+}
+
+/// The low 32 bytes of a non-negative BigInt, big-endian.
+priv fn int_to_bytes32(x: std.bigint.BigInt) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let v = x.clone()
+    for i in 0..32 {
+        let qr = std.bigint.BigInt.div_rem(v, std.bigint.BigInt.from_u64(256)) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+        out[31 - i] = qr.1.to_u64_wrapping().to_u8()
+        v = qr.0
+    }
+    out
+}
+
+/// A `Vec.copy_from`-style copy of `src` into `dst` at `at`.
+priv fn blit(src: [u8], at: u64, mut dst: [u8; 64]) {
+    for i in 0..src.len() { dst[at + i] = src[i] }
+}
+
+/// A point in Jacobian coordinates; z == 0 is the point at infinity.
+priv struct Jacob {
+    x: std.bigint.BigInt
+    y: std.bigint.BigInt
+    z: std.bigint.BigInt
+}
+
+priv fn inf() -> Jacob {
+    Jacob { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.one(), z: std.bigint.BigInt.zero() }
+}
+
+/// Jacobian doubling for a=0 curves. Infinity (or y = 0) in, infinity out.
+priv fn jdouble(pt: Jacob, p: std.bigint.BigInt) -> Jacob {
+    if pt.z.is_zero() || pt.y.is_zero() { return inf() }
+    let a = fsqr(pt.x, p)
+    let b = fsqr(pt.y, p)
+    let c = fsqr(b, p)
+    let xb = fadd(pt.x, b, p)
+    let d = fdouble(fsub(fsub(fsqr(xb, p), a, p), c, p), p)
+    let e = fadd(a, fdouble(a, p), p)
+    let f = fsqr(e, p)
+    let x3 = fsub(f, fdouble(d, p), p)
+    let c8 = fdouble(fdouble(fdouble(c, p), p), p)
+    let y3 = fsub(fmul(e, fsub(d, x3, p), p), c8, p)
+    let z3 = fdouble(fmul(pt.y, pt.z, p), p)
+    Jacob { x: x3, y: y3, z: z3 }
+}
+
+/// Jacobian point plus affine point (x2, y2). Handles infinity, doubling and
+/// cancellation (returns infinity when the sum is the point at infinity).
+priv fn jadd(pt: Jacob, x2: std.bigint.BigInt, y2: std.bigint.BigInt, p: std.bigint.BigInt) -> Jacob {
+    if pt.z.is_zero() { return Jacob { x: x2.clone(), y: y2.clone(), z: std.bigint.BigInt.one() } }
+    let z1z1 = fsqr(pt.z, p)
+    let u2 = fmul(x2, z1z1, p)
+    let s2 = fmul(y2, fmul(pt.z, z1z1, p), p)
+    let h = fsub(u2, pt.x, p)
+    let r = fdouble(fsub(s2, pt.y, p), p)
+    if h.is_zero() {
+        if r.is_zero() { return jdouble(pt, p) }
+        return inf()
+    }
+    let hh = fsqr(h, p)
+    let i = fdouble(fdouble(hh, p), p)
+    let j = fmul(h, i, p)
+    let v = fmul(pt.x, i, p)
+    let x3 = fsub(fsub(fsqr(r, p), j, p), fdouble(v, p), p)
+    let y3 = fsub(fmul(r, fsub(v, x3, p), p), fmul(pt.y, fdouble(j, p), p), p)
+    let z3 = fsub(fsub(fsqr(fadd(pt.z, h, p), p), z1z1, p), hh, p)
+    Jacob { x: x3, y: y3, z: z3 }
+}
+
+/// General Jacobian + Jacobian addition. Handles infinity, doubling and
+/// cancellation; the result is already reduced mod p.
+priv fn jac_add(a: Jacob, b: Jacob, p: std.bigint.BigInt) -> Jacob {
+    if a.z.is_zero() { return b.clone() }
+    if b.z.is_zero() { return a.clone() }
+    let z1z1 = fsqr(a.z, p)
+    let z2z2 = fsqr(b.z, p)
+    let u1 = fmul(a.x, z2z2, p)
+    let u2 = fmul(b.x, z1z1, p)
+    let s1 = fmul(a.y, fmul(b.z, z2z2, p), p)
+    let s2 = fmul(b.y, fmul(a.z, z1z1, p), p)
+    let h = fsub(u2, u1, p)
+    let r = fsub(s2, s1, p)
+    if h.is_zero() {
+        if r.is_zero() { return jdouble(a, p) }
+        return inf()
+    }
+    let hh = fsqr(h, p)
+    let hhh = fmul(h, hh, p)
+    let v = fmul(u1, hh, p)
+    let x3 = fsub(fsub(fsqr(r, p), hhh, p), fdouble(v, p), p)
+    let y3 = fsub(fmul(r, fsub(v, x3, p), p), fmul(s1, hhh, p), p)
+    let z3 = fmul(fmul(a.z, b.z, p), h, p)
+    Jacob { x: x3, y: y3, z: z3 }
+}
+
+/// Normalize to affine coordinates. x = y = 0 for the point at infinity.
+priv fn to_affine(pt: Jacob, p: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    if pt.z.is_zero() { return (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()) }
+    let zi = finv(pt.z, p)
+    let z2 = fmul(zi, zi, p)
+    let z3 = fmul(z2, zi, p)
+    (fmul(pt.x, z2, p), fmul(pt.y, z3, p))
+}
+
+/// k * (x, y) in Jacobian coordinates, for 1 <= k < n.
+priv fn mul_jac(k: std.bigint.BigInt, x: std.bigint.BigInt, y: std.bigint.BigInt, p: std.bigint.BigInt) -> Jacob {
+    let acc = inf()
+    let bits = k.bit_len()
+    for i in 0..bits {
+        acc = jdouble(acc, p)
+        let bit = std.bigint.BigInt.bit_and(std.bigint.BigInt.shr(k, bits - 1 - i), std.bigint.BigInt.one())
+        if !bit.is_zero() {
+            if acc.z.is_zero() {
+                acc = Jacob { x: x.clone(), y: y.clone(), z: std.bigint.BigInt.one() }
+            } else {
+                acc = jadd(acc, x, y, p)
+            }
+        }
+    }
+    acc
+}
+
+/// BIP-340 lift_x: the curve point with x coordinate `x` and even y, if any.
+priv fn lift_x(x: std.bigint.BigInt, p: std.bigint.BigInt) -> Option<(std.bigint.BigInt, std.bigint.BigInt)> {
+    if x >= p { return .None }
+    let c = fadd(fmul(fsqr(x, p), x, p), std.bigint.BigInt.from_u64(7), p)
+    let y = fpow(c, std.bigint.BigInt.shr(std.bigint.BigInt.add(p, std.bigint.BigInt.one()), 2), p)
+    if fsqr(y, p) != c { return .None }
+    if is_odd(y) {
+        return .Some((x.clone(), std.bigint.BigInt.sub(p, y)))
+    }
+    .Some((x.clone(), y))
+}
+
+/// BIP-340 tagged hash: SHA256(SHA256(tag) || SHA256(tag) || data).
+priv fn tagged_hash(tag: str, data: [u8]) -> [u8; 32] {
+    let taghash = std.crypto.sha256(std.bytes.of_str(tag))
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(taghash)
+    buf.push_bytes(taghash)
+    buf.push_bytes(data)
+    std.crypto.sha256(buf.view_of())
+}
+
+/// A buffer holding a || b || c.
+priv fn cat3(a: [u8], b: [u8], c: [u8]) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(a)
+    buf.push_bytes(b)
+    buf.push_bytes(c)
+    buf
+}
+
+/// True when `sk` is 32 bytes and lies in [1, n-1].
+pub fn seckey_is_valid(sk: [u8]) -> bool {
+    if sk.len() != 32 { return false }
+    let d = int_from_bytes(sk)
+    d >= std.bigint.BigInt.one() && d < order()
+}
+
+/// True when `pk` is a 32-byte x coordinate of a curve point (BIP-340 lift_x).
+pub fn pubkey_is_valid(pk: [u8]) -> bool {
+    if pk.len() != 32 { return false }
+    lift_x(int_from_bytes(pk), prime()) is .Some(_)
+}
+
+/// The 32-byte x-only (BIP-340) public key of `sk`.
+pub fn pubkey_from_seckey(sk: [u8]) -> [u8; 32] fails { SecpError } {
+    if !seckey_is_valid(sk) { fail .BadSecretKey }
+    let p = prime()
+    let pt = mul_jac(int_from_bytes(sk), gen_x(), gen_y(), p)
+    let (x, _y) = to_affine(pt, p)
+    int_to_bytes32(x)
+}
+
+/// BIP-340 Schnorr signature of the 32-byte `msg` under `sk`, with 32 bytes of
+/// `aux` randomness mixed into the nonce (all-zero `aux` is valid; signing is
+/// then fully deterministic).
+pub fn schnorr_sign(sk: [u8], msg: [u8], aux: [u8]) -> [u8; 64] fails { SecpError } {
+    if !seckey_is_valid(sk) { fail .BadSecretKey }
+    if msg.len() != 32 { fail .BadMessage }
+    if aux.len() != 32 { fail .BadMessage }
+    let p = prime()
+    let n = order()
+    let d0 = int_from_bytes(sk)
+    let pub = mul_jac(d0, gen_x(), gen_y(), p)
+    let (px, py) = to_affine(pub, p)
+    // BIP-340 adjusts the secret so the public key has even y.
+    let d = if is_odd(py) { std.bigint.BigInt.sub(n, d0) } else { d0 }
+    let pk = int_to_bytes32(px)
+    let t = int_to_bytes32(std.bigint.BigInt.bit_xor(d, int_from_bytes(tagged_hash("BIP0340/aux", aux))))
+    let nonce_buf = cat3(t, pk, msg)
+    let k0 = std.bigint.BigInt.rem(int_from_bytes(tagged_hash("BIP0340/nonce", nonce_buf.view_of())), n) ?? std.bigint.BigInt.zero()
+    if k0.is_zero() { fail .BadSecretKey }
+    let rpt = mul_jac(k0, gen_x(), gen_y(), p)
+    let (rx, ry) = to_affine(rpt, p)
+    let k = if is_odd(ry) { std.bigint.BigInt.sub(n, k0) } else { k0 }
+    let rbytes = int_to_bytes32(rx)
+    let challenge_buf = cat3(rbytes, pk, msg)
+    let e = std.bigint.BigInt.rem(int_from_bytes(tagged_hash("BIP0340/challenge", challenge_buf.view_of())), n) ?? std.bigint.BigInt.zero()
+    let s = std.bigint.BigInt.rem(std.bigint.BigInt.add(k, std.bigint.BigInt.rem(std.bigint.BigInt.mul(e, d), n) ?? std.bigint.BigInt.zero()), n) ?? std.bigint.BigInt.zero()
+    let sig: [u8; 64] = [0u8; 64]
+    blit(rbytes, 0, mut sig)
+    blit(int_to_bytes32(s), 32, mut sig)
+    sig
+}
+
+/// True when `sig` is a valid BIP-340 signature of the 32-byte `msg` under the
+/// x-only `pk`. Invalid lengths reduce to `false`, never a trap.
+pub fn schnorr_verify(pk: [u8], msg: [u8], sig: [u8]) -> bool {
+    if pk.len() != 32 || msg.len() != 32 || sig.len() != 64 { return false }
+    let p = prime()
+    let n = order()
+    let pub_pt = lift_x(int_from_bytes(pk), p)
+    let .Some((ppx, ppy)) = pub_pt else { return false }
+    let r = int_from_bytes(sig[0..32])
+    if r >= p { return false }
+    let s = int_from_bytes(sig[32..64])
+    if s >= n { return false }
+    let challenge_buf = cat3(sig[0..32], pk, msg)
+    let e = std.bigint.BigInt.rem(int_from_bytes(tagged_hash("BIP0340/challenge", challenge_buf.view_of())), n) ?? std.bigint.BigInt.zero()
+    // R = s*G - e*P = s*G + (n - e)*P, all in Jacobian.
+    let eg = mul_jac(s, gen_x(), gen_y(), p)
+    let ep = mul_jac(std.bigint.BigInt.sub(n, e), ppx, ppy, p)
+    let acc = jac_add(eg, ep, p)
+    if acc.z.is_zero() { return false }
+    let (rx, ry) = to_affine(acc, p)
+    !is_odd(ry) && rx == r
+}
+
+/// The 32-byte x coordinate of sk * lift_x(peer_pk), i.e. the shared secret
+/// point both sides derive. Used for NIP-44/NIP-04 conversation keys.
+pub fn ecdh_x(sk: [u8], peer_pk: [u8]) -> [u8; 32] fails { SecpError } {
+    if !seckey_is_valid(sk) { fail .BadSecretKey }
+    if peer_pk.len() != 32 { fail .BadPublicKey }
+    let peer = lift_x(int_from_bytes(peer_pk), prime())
+    if peer is .Some((px, py)) {
+        let pt = mul_jac(int_from_bytes(sk), px, py, prime())
+        if pt.z.is_zero() { fail .BadPublicKey }
+        let (x, _y) = to_affine(pt, prime())
+        return int_to_bytes32(x)
+    }
+    fail .BadPublicKey
+}

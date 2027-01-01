@@ -1,0 +1,173 @@
+namespace hoot.commands
+
+// The one-shot command-line interface: everything `hoot <flags>` can do without the TUI.
+
+/// The version this build reports.
+pub const VERSION: str = "0.1.0"
+
+/// How long a read from relays may take, in milliseconds.
+priv const QUERY_TIMEOUT_MS: u64 = 12_000
+
+/// True when `s` is 64 hexadecimal characters.
+pub fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// The hex public key named by `s`: 64 hex characters, an `npub1…` or an `nprofile1…`.
+pub fn resolve_pubkey(s: str) -> str {
+    let t = s.trim()
+    if is_hex64(t) { return std.text.ascii_lower_str(t) }
+    if t.starts_with("npub1") {
+        return try {
+            hoot.nip19.npub_decode(t)?
+        } catch {
+            _ => "",
+        }
+    }
+    if t.starts_with("nprofile1") {
+        return try {
+            hoot.nip19.nprofile_decode(t)?.0
+        } catch {
+            _ => "",
+        }
+    }
+    ""
+}
+
+/// The hex event id named by `s`: 64 hex characters, a `note1…` or an `nevent1…`.
+pub fn resolve_event_id(s: str) -> str {
+    let t = s.trim()
+    if is_hex64(t) { return std.text.ascii_lower_str(t) }
+    if t.starts_with("note1") {
+        return try {
+            hoot.nip19.note_decode(t)?
+        } catch {
+            _ => "",
+        }
+    }
+    if t.starts_with("nevent1") {
+        return try {
+            hoot.nip19.nevent_decode(t)?.0
+        } catch {
+            _ => "",
+        }
+    }
+    ""
+}
+
+/// The first eight characters of a hex key, for compact output.
+pub fn short_key(hex: str) -> str {
+    if hex.len() < 8 { return hex.clone() }
+    hex[0..8].clone()
+}
+
+/// The relays a command should use: the `-r` override when given, else the saved list.
+pub fn relays_for(args: hoot.cli.Args) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } {
+    match hoot.cli.relay_override(args) {
+        .Some(list) => list,
+        .None => hoot.store.relay_list(),
+    }
+}
+
+/// The current wall-clock time in seconds.
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { return 0u64 }
+    (ns / 1_000_000_000).to_u64()
+}
+
+/// `events` newest first, by `created_at`.
+pub fn newest_first(events: Vec<hoot.event.Event>) -> Vec<hoot.event.Event> {
+    let out: Vec<hoot.event.Event> = []
+    for ev in events {
+        out.push(ev.clone())
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1].created_at < cur.created_at {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+/// The one `-set key=value` item, or `.None` when it is not `key=value` with a lowercase key.
+pub fn parse_set(item: str) -> Option<(str, str)> {
+    let eq = item.find("=") ?? 0u64
+    if eq == 0 { return .None }
+    let key = item[0..eq].trim().clone()
+    if key.len() == 0 { return .None }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok { return .None }
+    }
+    .Some((key, item[(eq + 1)..item.len()].clone()))
+}
+
+/// `current` (a kind-0 profile JSON object, possibly empty) with `sets` applied: a non-empty value
+/// replaces or adds the field, an empty value removes it. Every other field is kept as written.
+pub fn merge_profile(current: str, sets: Vec<(str, str)>) -> str {
+    let parsed = try {
+        std.json.Value.parse(current)?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+    let builder = std.json.object()
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let replaced = false
+                for entry in sets {
+                    if entry.0 == key { replaced = true }
+                }
+                if !replaced {
+                    builder.push(key, values.get(i).clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    for entry in sets {
+        if entry.1.len() > 0 {
+            builder.push(entry.0.clone(), std.json.Value.Str { value: entry.1.clone() })
+        }
+    }
+    builder.finish().encode()
+}
+
+/// Prints how each relay answered and returns true when at least one accepted.
+pub fn publish_and_report(ev: hoot.event.Event, relays: Vec<str>, what: str) -> bool
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let results = hoot.relay.publish(relays, ev, QUERY_TIMEOUT_MS)
+    let accepted = false
+    for r in results {
+        if r.1 {
+            accepted = true
+            hoot.prompt.out("${what}: accepted by ${r.0}\n")
+        } else {
+            hoot.prompt.out("${what}: rejected by ${r.0}: ${r.2}\n")
+        }
+    }
+    accepted
+}
+
+/// Prints the events of a feed, newest first.
+pub fn print_events(events: Vec<hoot.event.Event>) needs { std.sys.Stdio } {
+    for ev in newest_first(events) {
+        hoot.prompt.out("${short_key(ev.pubkey)} (${ev.created_at}): ${ev.content}\n\n")
+    }
+}

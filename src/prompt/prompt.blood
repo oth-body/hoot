@@ -1,0 +1,77 @@
+namespace hoot.prompt
+
+// Terminal prompts for the command-line interface.
+
+/// Writes `text` to stderr, so stdout stays clean for scripts.
+pub fn note(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Writes `text` to stdout.
+pub fn out(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    } catch {
+        _ => (),
+    }
+}
+
+/// Reads one line from stdin, echoing it.
+pub fn read_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let n = try {
+        std.sys.Stdio.read_in(mut buf)?
+    } catch {
+        _ => 0u64,
+    }
+    if n == 0 { return "" }
+    let text = std.text.from_utf8(buf.view_of()[0..n].to_vec()) ?? ""
+    text.trim().clone()
+}
+
+/// Reads one line from stdin without echoing it, prompting with `label` on stderr. Falls back to
+/// an echoed read when stdin is not a terminal (pipes, CI), where nothing is echoed anyway.
+pub fn read_hidden(label: str) -> str
+    needs { std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    std.sys.Stdio.eprintln(label)
+    let host = terminal.Host.open()
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        return read_line()
+    }
+    let bytes: Vec<u8> = []
+    let deadline = std.sys.Clock.now() + 120_000_000_000u64
+    let done = false
+    while !done {
+        let chunk: [u8; 64] = [0u8; 64]
+        let n = terminal.Host.read(mut host, deadline, mut chunk)
+        if n <= 0 { break }
+        for i in 0..n.to_u64() {
+            let b = chunk[i]
+            if b == 13u8 || b == 10u8 {
+                done = true
+            } else if b == 127u8 || b == 8u8 {
+                if bytes.len() > 0 { let _ = bytes.pop() ?? 0u8 }
+            } else if b == 3u8 {
+                // Ctrl-C: give up on the prompt.
+                done = true
+            } else {
+                bytes.push(b)
+            }
+        }
+    }
+    let _ = terminal.Host.close(move host)
+    std.sys.Stdio.eprintln("")
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// The password for unlocking or storing a key: `HOOT_PASSWORD` when set, otherwise a hidden
+/// prompt.
+pub fn password() -> str
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let from_env = std.sys.Env.var("HOOT_PASSWORD")
+    if from_env is .Some(value) {
+        if value.len() > 0 { return value }
+    }
+    read_hidden("Enter encryption password: ")
+}

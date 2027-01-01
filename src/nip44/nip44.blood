@@ -1,0 +1,178 @@
+namespace hoot.nip44
+
+/// NIP-44 v2 encrypted payloads (and the conversation keys they derive from), in pure Blood.
+///
+/// `conversation_key` is HKDF-SHA256-extract over the secp256k1 shared x coordinate; each message
+/// derives a ChaCha20 key, a ChaCha20 nonce and an HMAC-SHA256 key from that conversation key and
+/// a fresh 32-byte nonce. Legacy NIP-04 (AES-256-CBC) is not implemented: Blood's standard
+/// library exposes no AES block cipher, only AES-GCM.
+pub enum Nip44Error {
+    /// The payload is not valid base64, or its framing is wrong.
+    BadPayload,
+    /// The payload does not start with version byte 0x02.
+    BadVersion,
+    /// The HMAC does not match the ciphertext.
+    BadMac,
+    /// The decrypted plaintext is not correctly padded.
+    BadPadding,
+    /// The plaintext is empty or longer than 65535 bytes.
+    TooLong,
+    /// A key or nonce of the wrong length was supplied.
+    BadKey,
+}
+
+impl std.Show for Nip44Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadPayload => s.push("nip44 payload is malformed"),
+            .BadVersion => s.push("nip44 payload has an unsupported version"),
+            .BadMac => s.push("nip44 payload failed its MAC check"),
+            .BadPadding => s.push("nip44 plaintext padding is invalid"),
+            .TooLong => s.push("nip44 plaintext must be 1 to 65535 bytes"),
+            .BadKey => s.push("nip44 key or nonce has the wrong length"),
+        }
+    }
+}
+
+/// The NIP-44 version byte this module writes and accepts.
+pub const VERSION: u8 = 2u8
+
+/// The smallest payload: version + nonce + a 34-byte padded block + MAC.
+priv const MIN_PAYLOAD_LEN: u64 = 99
+
+/// The conversation key for `sk` and `peer_pk`: HKDF-SHA256-extract(salt "nip44-v2",
+/// ikm = x coordinate of sk * peer_pk).
+pub fn conversation_key(sk: [u8], peer_pk: [u8]) -> [u8; 32] fails { Nip44Error } {
+    let shared = try {
+        hoot.secp256k1.ecdh_x(sk, peer_pk)?
+    } catch {
+        _ => fail Nip44Error.BadKey,
+    }
+    std.crypto.hkdf_sha256_extract(std.bytes.of_str("nip44-v2"), shared)
+}
+
+/// The per-message (chacha key, chacha nonce, hmac key) for `conversation_key` and `nonce`.
+pub fn message_keys(conversation_key: [u8; 32], nonce: [u8; 32])
+    -> ([u8; 32], [u8; 12], [u8; 32]) fails { Nip44Error } {
+    let okm = try {
+        std.crypto.hkdf_sha256_expand(conversation_key, nonce, 76u64)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail Nip44Error.BadKey,
+    }
+    if okm.len() != 76 { fail Nip44Error.BadKey }
+    let chacha_key: [u8; 32] = [0u8; 32]
+    let chacha_nonce: [u8; 12] = [0u8; 12]
+    let hmac_key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { chacha_key[i] = okm[i] }
+    for i in 0..12 { chacha_nonce[i] = okm[32 + i] }
+    for i in 0..32 { hmac_key[i] = okm[44 + i] }
+    (chacha_key, chacha_nonce, hmac_key)
+}
+
+/// The length `pad` pads an `unpadded`-byte plaintext to, per NIP-44. The two-byte length prefix
+/// is not counted here: a padded block is `calc_padded_len(n) + 2` bytes long.
+pub fn calc_padded_len(unpadded: u64) -> u64 {
+    if unpadded <= 32 { return 32 }
+    let next_power = next_power_of_two(unpadded)
+    let chunk = if next_power <= 256 { 32 } else { next_power / 8 }
+    chunk * (((unpadded - 1) / chunk) + 1)
+}
+
+/// The smallest power of two greater than or equal to `n`, for n >= 1.
+priv fn next_power_of_two(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n { p *= 2 }
+    p
+}
+
+/// The NIP-44 padded plaintext: a two-byte big-endian length, the plaintext, then zero padding.
+priv fn pad(plaintext: [u8]) -> std.bytes.Bytes fails { Nip44Error } {
+    let n = plaintext.len()
+    if n == 0 || n > 65535 { fail Nip44Error.TooLong }
+    let padded_len = calc_padded_len(n)
+    let out = std.bytes.Bytes.with_capacity(padded_len + 2)
+    out.push_u16_be(n.to_u16())
+    out.push_bytes(plaintext)
+    for _ in 0..(padded_len - n) { out.push_byte(0u8) }
+    out
+}
+
+/// HMAC-SHA256 over `a` then `b`.
+priv fn mac(key: [u8; 32], a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.HmacSha256.new(key)
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+/// ChaCha20 (RFC 8439, counter 0) applied to `data`.
+priv fn chacha(key: [u8; 32], nonce: [u8; 12], data: [u8]) -> std.bytes.Bytes fails { Nip44Error } {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    try {
+        std.crypto.chacha20_xor(key, 0u32, nonce, data, mut out)?
+    } catch {
+        _ => fail Nip44Error.BadPayload,
+    }
+    out
+}
+
+/// A random 32-byte NIP-44 nonce.
+pub fn random_nonce() -> [u8; 32] needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => [],
+    }
+    let out: [u8; 32] = [0u8; 32]
+    if raw.len() != 32 { return out }
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// The NIP-44 v2 payload for `plaintext` under `conversation_key` with the given 32-byte `nonce`.
+/// Fails when the plaintext is empty or longer than 65535 bytes.
+pub fn encrypt(conversation_key: [u8; 32], plaintext: str, nonce: [u8; 32]) -> str fails { Nip44Error } {
+    let padded = pad(std.bytes.of_str(plaintext))?
+    let (chacha_key, chacha_nonce, hmac_key) = message_keys(conversation_key, nonce)?
+    let ciphertext = chacha(chacha_key, chacha_nonce, padded.view_of())?
+    let tag = mac(hmac_key, nonce, ciphertext.view_of())
+    let raw = std.bytes.Bytes.with_capacity(1 + 32 + ciphertext.len() + 32)
+    raw.push_byte(VERSION)
+    raw.push_bytes(nonce)
+    raw.push_bytes(ciphertext.view_of())
+    raw.push_bytes(tag)
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+}
+
+/// The plaintext of a NIP-44 v2 `payload` under `conversation_key`.
+pub fn decrypt(conversation_key: [u8; 32], payload: str) -> str fails { Nip44Error } {
+    let raw: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(payload), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail Nip44Error.BadPayload,
+    }
+    if raw.len() < MIN_PAYLOAD_LEN { fail Nip44Error.BadPayload }
+    if raw[0] != VERSION { fail Nip44Error.BadVersion }
+    let nonce: [u8; 32] = [0u8; 32]
+    for i in 0..32 { nonce[i] = raw[1 + i] }
+    let body_len = raw.len() - 32
+    let ct_len = body_len - 33
+    // The smallest padded block is 34 bytes and the largest is 65535 + 2.
+    if ct_len < 34 || ct_len > 65537 { fail Nip44Error.BadPayload }
+    let ciphertext = raw.slice(33, body_len)
+    let (chacha_key, chacha_nonce, hmac_key) = message_keys(conversation_key, nonce)?
+    let expected = mac(hmac_key, nonce, ciphertext.view_of())
+    let given = raw.slice(body_len, raw.len())
+    if !std.crypto.ct_eq(expected, given) { fail Nip44Error.BadMac }
+    let padded = chacha(chacha_key, chacha_nonce, ciphertext.view_of())?
+    let n = (padded.byte(0).to_u64() << 8) | padded.byte(1).to_u64()
+    if n == 0 || n > 65535 { fail Nip44Error.BadPadding }
+    if calc_padded_len(n) + 2 != padded.len() { fail Nip44Error.BadPadding }
+    for i in (n + 2)..padded.len() {
+        if padded.byte(i) != 0u8 { fail Nip44Error.BadPadding }
+    }
+    let text: Vec<u8> = padded.view_of()[2..(n + 2)].to_vec()
+    try {
+        std.text.from_utf8(text)?
+    } catch {
+        std.Malformed { .. } => fail Nip44Error.BadPadding,
+    }
+}

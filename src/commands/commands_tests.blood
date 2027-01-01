@@ -1,0 +1,74 @@
+namespace hoot.commands
+
+priv fn ev(id: str, created_at: u64) -> hoot.event.Event {
+    hoot.event.Event { id: id.clone(), pubkey: "aa", created_at: created_at, kind: 1, content: id.clone() }
+}
+
+test "is_hex64 accepts only 64 hex characters" {
+    assert is_hex64("0000000000000000000000000000000000000000000000000000000000000001")
+    assert is_hex64("ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789")
+    assert !is_hex64("")
+    assert !is_hex64("000000000000000000000000000000000000000000000000000000000000000")
+    assert !is_hex64("000000000000000000000000000000000000000000000000000000000000000z")
+}
+
+test "resolve_pubkey reads hex, npub and nprofile" {
+    let hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d"
+    assert resolve_pubkey(hex) == hex
+    assert resolve_pubkey("  ${hex}  ") == hex
+    let npub = hoot.nip19.npub_encode(hex)
+    assert resolve_pubkey(npub) == hex
+    let nprofile = hoot.nip19.nprofile_encode(hex, ["wss://relay.example"])
+    assert resolve_pubkey(nprofile) == hex
+    assert resolve_pubkey("not-a-key") == ""
+    assert resolve_pubkey("npub1invalid") == ""
+}
+
+test "resolve_event_id reads hex, note and nevent" {
+    let hex = "0b34d9b6e8d0e6c2b1a1a0e5e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a"
+    assert resolve_event_id(hex) == hex
+    assert resolve_event_id(hoot.nip19.note_encode(hex)) == hex
+    assert resolve_event_id(hoot.nip19.nevent_encode(hex, ["wss://relay.example"], "")) == hex
+    assert resolve_event_id("nope") == ""
+}
+
+test "short_key trims to eight characters" {
+    assert short_key("0123456789abcdef") == "01234567"
+    assert short_key("abc") == "abc"
+}
+
+test "newest_first sorts by created_at descending" {
+    let sorted = newest_first([ev("a", 10u64), ev("b", 30u64), ev("c", 20u64)])
+    assert sorted.len() == 3
+    assert sorted[0].id == "b"
+    assert sorted[1].id == "c"
+    assert sorted[2].id == "a"
+    assert newest_first([]).len() == 0
+}
+
+test "parse_set accepts lowercase keys and rejects the rest" {
+    assert parse_set("name=Alice") == Option.Some(("name", "Alice"))
+    assert parse_set("website=") == Option.Some(("website", ""))
+    assert parse_set("about=a=b") == Option.Some(("about", "a=b"))
+    assert parse_set("Name=Alice") is Option.None
+    assert parse_set("name") is Option.None
+    assert parse_set("=Alice") is Option.None
+}
+
+test "merge_profile keeps unknown fields and applies sets" {
+    let current = "{\"name\":\"Alice\",\"about\":\"hi\",\"bot\":false}"
+    let merged = merge_profile(current, [("name", "Bob"), ("website", "https://bob.example"), ("about", "")])
+    assert merged == "{\"bot\":false,\"name\":\"Bob\",\"website\":\"https://bob.example\"}"
+}
+
+test "merge_profile starts from an empty profile" {
+    assert merge_profile("", [("name", "Alice")]) == "{\"name\":\"Alice\"}"
+    assert merge_profile("{}", []) == "{}"
+}
+
+test "relays_for prefers the -r override" {
+    provide { std.sys.Host } {
+        let with_override = hoot.cli.parse(["hoot", "-r", "wss://one.example, wss://two.example"])?
+        assert relays_for(with_override) == ["wss://one.example", "wss://two.example"]
+    }
+}

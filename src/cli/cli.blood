@@ -1,0 +1,212 @@
+namespace hoot.cli
+
+/// A problem found while scanning the command line.
+pub enum CliError {
+    UnknownFlag,
+    MissingValue,
+    BadNumber,
+    Conflicting,
+}
+
+impl std.Show for CliError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .UnknownFlag => s.push("unknown flag"),
+            .MissingValue => s.push("flag is missing its value"),
+            .BadNumber => s.push("expected an unsigned integer"),
+            .Conflicting => s.push("conflicting flags"),
+        }
+    }
+}
+
+/// The result of parsing the command line. One field per flag; `any` is true when
+/// at least one flag or positional operand was given (the TUI runs only when it is
+/// false).
+pub struct Args {
+    pub message: Option<str> = .None
+    pub key: Option<str> = .None
+    pub store: bool = false
+    pub relays: Option<str> = .None
+    pub list: bool = false
+    pub profile: bool = false
+    pub update: Option<str> = .None
+    pub set: Vec<str> = []
+    pub dms: bool = false
+    pub dm: Option<str> = .None
+    pub replies: Option<str> = .None
+    pub version: bool = false
+    pub npub: bool = false
+    pub nwc: Option<str> = .None
+    pub tip: Option<u64> = .None
+    pub zap: Option<u64> = .None
+    pub event: Option<str> = .None
+    pub comment: Option<str> = .None
+    pub user: Option<str> = .None
+    pub register_handler: Option<str> = .None
+    pub platform: Option<str> = .Some("web")
+    pub url_template: Option<str> = .None
+    pub recommend: Option<str> = .None
+    pub find_handlers: Option<u64> = .None
+    pub help: bool = false
+    pub any: bool = false
+}
+
+/// Parse the argument vector (program name at index 0) into `Args`.
+/// Accepts `-flag`, `--flag`, `-flag=value` and `-flag value`; boolean flags
+/// take no value (though `-flag=false` is honoured). Flag parsing stops at the
+/// first positional operand or a bare `--`, matching Go's `flag` package.
+pub fn parse(argv: Vec<str>) -> Args fails { CliError } {
+    let message: Option<str> = .None
+    let key: Option<str> = .None
+    let store = false
+    let relays: Option<str> = .None
+    let list = false
+    let profile = false
+    let update: Option<str> = .None
+    let set: Vec<str> = []
+    let dms = false
+    let dm: Option<str> = .None
+    let replies: Option<str> = .None
+    let version = false
+    let npub = false
+    let nwc: Option<str> = .None
+    let tip: Option<u64> = .None
+    let zap: Option<u64> = .None
+    let event: Option<str> = .None
+    let comment: Option<str> = .None
+    let user: Option<str> = .None
+    let register_handler: Option<str> = .None
+    let platform: Option<str> = .Some("web")
+    let url_template: Option<str> = .None
+    let recommend: Option<str> = .None
+    let find_handlers: Option<u64> = .None
+    let help = false
+    let any = false
+
+    loop (i: u64 = 1) {
+        if i >= argv.len() { break }
+        let arg = argv[i]
+
+        if arg == "--" {
+            if i + 1 < argv.len() { any = true }
+            break
+        }
+        if arg == "-" || !arg.starts_with("-") {
+            any = true
+            break
+        }
+
+        let body = if arg.starts_with("--") { arg[2..] } else { arg[1..] }
+        let eq = body.find("=") ?? body.len()
+        let has_value = eq < body.len()
+        let name = body[0..eq]
+
+        // Boolean flags take no value; -flag=false is still honoured.
+        match name {
+            "s" => { any = true; store = if has_value { parse_bool(body[eq + 1..])? } else { true }; continue(i + 1) }
+            "l" => { any = true; list = if has_value { parse_bool(body[eq + 1..])? } else { true }; continue(i + 1) }
+            "p" => { any = true; profile = if has_value { parse_bool(body[eq + 1..])? } else { true }; continue(i + 1) }
+            "dms" => { any = true; dms = if has_value { parse_bool(body[eq + 1..])? } else { true }; continue(i + 1) }
+            "version" => { any = true; version = if has_value { parse_bool(body[eq + 1..])? } else { true }; continue(i + 1) }
+            "npub" => { any = true; npub = if has_value { parse_bool(body[eq + 1..])? } else { true }; continue(i + 1) }
+            "h" | "help" => { any = true; help = if has_value { parse_bool(body[eq + 1..])? } else { true }; continue(i + 1) }
+            _ => {}
+        }
+
+        // Everything else takes a value.
+        any = true
+        match name {
+            "m" | "k" | "r" | "u" | "set" | "dm" | "replies" | "nwc" | "event" | "comment" | "user" | "register-handler" | "platform" | "url-template" | "recommend" | "tip" | "zap" | "find-handlers" => {
+                let value = if has_value { body[eq + 1..].clone() } else {
+                    if i + 1 >= argv.len() { fail .MissingValue }
+                    argv[i + 1].clone()
+                }
+                let step = if has_value { 1 } else { 2 }
+                match name {
+                    "m" => { message = .Some(value) }
+                    "k" => { key = .Some(value) }
+                    "r" => { relays = .Some(value) }
+                    "u" => { update = .Some(value) }
+                    "set" => { set.push(value) }
+                    "dm" => { dm = .Some(value) }
+                    "replies" => { replies = .Some(value) }
+                    "nwc" => { nwc = .Some(value) }
+                    "event" => { event = .Some(value) }
+                    "comment" => { comment = .Some(value) }
+                    "user" => { user = .Some(value) }
+                    "register-handler" => { register_handler = .Some(value) }
+                    "platform" => { platform = .Some(value) }
+                    "url-template" => { url_template = .Some(value) }
+                    "recommend" => { recommend = .Some(value) }
+                    "tip" => { tip = .Some(parse_num(value)?) }
+                    "zap" => { zap = .Some(parse_num(value)?) }
+                    "find-handlers" => { find_handlers = .Some(parse_num(value)?) }
+                    _ => {}
+                }
+                continue(i + step)
+            }
+            _ => { fail .UnknownFlag }
+        }
+    }
+
+    Args {
+        message: message
+        key: key
+        store: store
+        relays: relays
+        list: list
+        profile: profile
+        update: update
+        set: set
+        dms: dms
+        dm: dm
+        replies: replies
+        version: version
+        npub: npub
+        nwc: nwc
+        tip: tip
+        zap: zap
+        event: event
+        comment: comment
+        user: user
+        register_handler: register_handler
+        platform: platform
+        url_template: url_template
+        recommend: recommend
+        find_handlers: find_handlers
+        help: help
+        any: any
+    }
+}
+
+/// The `-r` value split on commas, trimmed, with empty entries dropped.
+/// `Option.None` when `-r` was not given.
+pub fn relay_override(a: Args) -> Option<Vec<str>> {
+    match a.relays {
+        .Some(raw) => {
+            let out: Vec<str> = []
+            for part in raw.split(",") {
+                let t = part.trim()
+                if t.len() > 0 { out.push(t) }
+            }
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+/// One line per flag, in declaration order, after a leading usage line.
+pub fn usage() -> str {
+    "usage: hoot [flags]\n  -m <text>                  Message to post\n  -k <nsec>                  Private key to store (use with -s)\n  -s                         Store a new private key\n  -r <urls>                  Comma-separated list of relay URLs\n  -l                         List last 4 posts from your profile\n  -p                         Retrieve and display profile info\n  -u <json>                  Replace your whole profile with this JSON\n  -set <key=value>           Change one profile field (repeatable)\n  -dms                       View direct messages\n  -dm <npub|hex>             Send -m as a private DM (NIP-17) to this user\n  -replies <id>              View replies/reactions for an event ID\n  -version                   Display the version\n  -npub                      Print your public key (npub) and exit\n  -nwc <uri>                 Set NWC URI for tipping\n  -tip <sats>                Amount in sats to tip (requires -user)\n  -zap <sats>                Amount in sats to zap (requires -user)\n  -event <id>                Event ID to zap (use with -zap)\n  -comment <text>            Optional comment for a zap (use with -zap)\n  -user <addr>               User to tip or zap\n  -register-handler <kinds>  Register as handler for kinds\n  -platform <name>           Platform for handler (default: web)\n  -url-template <tpl>        URL template for handler\n  -recommend <pk:d:kind>     Recommend an app for a kind\n  -find-handlers <kind>      Find handlers for a specific kind\n  -h, --help                 Show this help\n"
+}
+
+fn parse_bool(v: str) -> bool fails { CliError } {
+    let low = std.text.ascii_lower_str(v)
+    if low == "true" { return true }
+    if low == "false" { return false }
+    fail .BadNumber
+}
+
+fn parse_num(v: str) -> u64 fails { CliError } {
+    std.num.parse_u64(v) catch { std.Malformed { .. } => fail .BadNumber, std.Overflow { .. } => fail .BadNumber }
+}

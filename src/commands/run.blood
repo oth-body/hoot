@@ -1,0 +1,407 @@
+namespace hoot.commands
+
+// The dispatcher: reads the parsed flags and runs one command.
+
+/// Everything the CLI needs from the host.
+pub fn run(args: hoot.cli.Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls,
+            std.tasks.Tasks, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if !args.any {
+        return hoot.tui.run()
+    }
+    if args.version {
+        hoot.prompt.out("hoot ${VERSION}\n")
+        return 0
+    }
+    if args.help {
+        hoot.prompt.out(hoot.cli.usage())
+        return 0
+    }
+    if args.nwc is .Some(uri) {
+        match try { hoot.store.save_nwc(uri)? } {
+            .Ok(_) => {
+                hoot.prompt.out("NWC URI saved successfully.\n")
+                return 0
+            },
+            .Err(_) => return fail_with("Could not save the NWC URI."),
+        }
+    }
+    if args.tip is .Some(_) && args.zap is .Some(_) {
+        return fail_with("Cannot use -tip and -zap together")
+    }
+    if args.zap is .Some(amount) && amount == 0u64 {
+        return fail_with("Zap failed: amount must be a positive number of sats")
+    }
+    if (args.event is .Some(_) || args.comment is .Some(_)) && args.zap is .None {
+        return fail_with("Use -event and -comment together with -zap <sats>")
+    }
+    if args.dm is .Some(_) && args.message is .None {
+        return fail_with("Use -dm together with -m \"message\"")
+    }
+
+    if args.tip is .Some(amount) {
+        return send_tip(args, amount)
+    }
+
+    if args.store {
+        return store_key(args)
+    }
+
+    let profile = hoot.store.default_profile()
+    if profile is .None {
+        return fail_with("No key stored: run: hoot -s -k <nsec>")
+    }
+    let .Some(me) = profile else { return fail_with("No key stored: run: hoot -s -k <nsec>") }
+
+    // -npub needs no password while the profile knows its public key.
+    if args.npub && me.pubkey.len() == 64 {
+        hoot.prompt.out("${hoot.nip19.npub_encode(me.pubkey)}\n")
+        return 0
+    }
+
+    let password = hoot.prompt.password()
+    let sk = match try { hoot.store.unlock(me.id, password)? } {
+        .Ok(key) => key,
+        .Err(hoot.store.StoreError.BadPassword) => return fail_with("Wrong password."),
+        .Err(_) => return fail_with("Could not unlock the stored key."),
+    }
+    let pk = match try { hoot.sign.pubkey_hex(sk)? } {
+        .Ok(hex) => hex,
+        .Err(_) => return fail_with("The stored key is not a valid Nostr secret key."),
+    }
+
+    if args.npub {
+        hoot.prompt.out("${hoot.nip19.npub_encode(pk)}\n")
+        return 0
+    }
+
+    let relays = relays_for(args)
+
+    if args.zap is .Some(amount) { return send_zap(args, amount, sk, relays) }
+    if args.register_handler is .Some(kinds) { return register_handler(kinds, args, sk, relays) }
+    if args.recommend is .Some(spec) { return recommend(spec, args, sk, relays) }
+    if args.find_handlers is .Some(kind) { return find_handlers(kind, relays) }
+    if args.list { return list_posts(pk, relays) }
+    if args.dms { return show_dms(sk, pk, relays) }
+    if args.replies is .Some(ref) { return show_replies(ref, relays) }
+    if args.profile { return show_profile(pk, relays) }
+    if args.set.len() > 0 { return set_profile(args.set, sk, pk, relays) }
+    if args.update is .Some(json) { return update_profile(json, sk, relays) }
+    if args.dm is .Some(to) {
+        if args.message is .Some(text) { return send_dm(to, text, sk, relays) }
+        return fail_with("Use -dm together with -m \"message\"")
+    }
+    if args.message is .Some(text) { return post_note(text, sk, relays) }
+
+    hoot.prompt.out("Your Nostr public key (npub): ${hoot.nip19.npub_encode(pk)}\n")
+    0
+}
+
+/// Reports `message` on stderr and returns exit code 1.
+priv fn fail_with(message: str) -> u8 needs { std.sys.Stdio } {
+    hoot.prompt.note(message)
+    1
+}
+
+/// Signs `ev` with `sk`, or `.None` when the key is unusable.
+priv fn signed(move ev: hoot.event.Event, sk: [u8]) -> Option<hoot.event.Event> {
+    try {
+        .Some(hoot.sign.sign(move ev, sk)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// `-s -k <nsec|hex>`: store a key, encrypted with a password.
+priv fn store_key(args: hoot.cli.Args) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let .Some(raw) = args.key else { return fail_with("Error: Must provide a private key with -k when using -s") }
+    let hex = if raw.starts_with("nsec1") {
+        try {
+            hoot.nip19.nsec_decode(raw)?
+        } catch {
+            _ => "",
+        }
+    } else {
+        std.text.ascii_lower_str(raw.trim())
+    }
+    if !is_hex64(hex) { return fail_with("Error: -k must be an nsec1… key or 64 hex characters") }
+    let password = hoot.prompt.password()
+    let profile = match try { hoot.store.add_profile("hoot", hex, password)? } {
+        .Ok(p) => p,
+        .Err(_) => return fail_with("Failed to store key."),
+    }
+    let pk = match try { hoot.sign.pubkey_hex(std.enc.hex_decode_vec(hex) ?? [])? } {
+        .Ok(hex_pk) => hex_pk,
+        .Err(_) => return fail_with("Failed to derive the public key."),
+    }
+    let _ = try { hoot.store.set_profile_pubkey(profile.id, pk)? } catch { _ => () }
+    hoot.prompt.out("Key stored.\n")
+    0
+}
+
+/// `-m "text"`: publish a kind 1 note with `t` tags for its hashtags.
+priv fn post_note(text: str, sk: [u8], relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let ev = hoot.event.Event {
+        created_at: now_secs()
+        kind: 1
+        tags: hoot.event.hashtag_tags(text)
+        content: text.clone()
+    }
+    let .Some(sig) = signed(ev, sk) else { return fail_with("Failed to sign the note.") }
+    if publish_and_report(sig, relays, "post") { 0 } else { fail_with("Publishing failed: no relay accepted the note.") }
+}
+
+/// `-l`: the last four notes of `pk`.
+priv fn list_posts(pk: str, relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let filter = hoot.relay.Filter { authors: [pk.clone()], kinds: [1], limit: Option.Some(4u64) }
+    let events = hoot.relay.query(relays, [filter], QUERY_TIMEOUT_MS)
+    if events.len() == 0 {
+        hoot.prompt.out("No notes found.\n")
+        return 0
+    }
+    print_events(events)
+    0
+}
+
+/// `-p`: the kind 0 profile of `pk`.
+priv fn show_profile(pk: str, relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let filter = hoot.relay.Filter { authors: [pk.clone()], kinds: [0], limit: Option.Some(1u64) }
+    let events = hoot.relay.query(relays, [filter], QUERY_TIMEOUT_MS)
+    if events.len() == 0 { return fail_with("No profile found.") }
+    let content = events[0].content
+    let pretty = try { std.json.format_pretty(content)? } catch { _ => content.clone() }
+    hoot.prompt.out("${pretty}\n")
+    0
+}
+
+/// `-u '<json>'`: replace the whole profile.
+priv fn update_profile(json: str, sk: [u8], relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let ev = hoot.event.Event { created_at: now_secs(), kind: 0, content: json.clone() }
+    let .Some(sig) = signed(ev, sk) else { return fail_with("Failed to sign the profile.") }
+    if publish_and_report(sig, relays, "profile update") { 0 } else { fail_with("Profile update failed: no relay accepted it.") }
+}
+
+/// `-set key=value`: change single profile fields, keeping the rest.
+priv fn set_profile(items: Vec<str>, sk: [u8], pk: str, relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let sets: Vec<(str, str)> = []
+    for item in items {
+        match parse_set(item) {
+            .Some(entry) => sets.push(entry),
+            .None => return fail_with("-set ${item}: use key=value with a lowercase key, e.g. -set name=Alice (an empty value removes the field)"),
+        }
+    }
+    let filter = hoot.relay.Filter { authors: [pk.clone()], kinds: [0], limit: Option.Some(1u64) }
+    let events = hoot.relay.query(relays, [filter], QUERY_TIMEOUT_MS)
+    let current = if events.len() > 0 { events[0].content } else { "{}" }
+    let content = merge_profile(current, sets)
+    let ev = hoot.event.Event { created_at: now_secs(), kind: 0, content: content }
+    let .Some(sig) = signed(ev, sk) else { return fail_with("Failed to sign the profile.") }
+    if publish_and_report(sig, relays, "profile update") { 0 } else { fail_with("Profile update failed: no relay accepted it.") }
+}
+
+/// `-dms`: the private messages addressed to this key.
+priv fn show_dms(sk: [u8], pk: str, relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let wraps = hoot.relay.query(relays, [hoot.nip17.inbox_filter(pk, 50u64)], QUERY_TIMEOUT_MS)
+    let msgs: Vec<hoot.nip17.DirectMessage> = []
+    for w in wraps {
+        if hoot.nip17.unwrap(sk, w) is .Some(m) { msgs.push(m) }
+    }
+    if msgs.len() == 0 {
+        hoot.prompt.out("No direct messages found.\n")
+        return 0
+    }
+    hoot.prompt.out("Your recent direct messages:\n")
+    // Newest first.
+    let i: u64 = 1
+    while i < msgs.len() {
+        let cur = msgs[i].clone()
+        let j = i
+        while j > 0 && msgs[j - 1].created_at < cur.created_at {
+            msgs[j] = msgs[j - 1].clone()
+            j -= 1
+        }
+        msgs[j] = cur
+        i += 1
+    }
+    for m in msgs {
+        hoot.prompt.out("${short_key(m.sender)} (${m.created_at}): ${m.content}\n\n")
+    }
+    0
+}
+
+/// `-dm <npub> -m "text"`: send a gift-wrapped private message.
+priv fn send_dm(to: str, text: str, sk: [u8], relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let recipient = resolve_pubkey(to)
+    if recipient.len() != 64 { return fail_with("Invalid -dm recipient: expected an npub or a 64-character hex pubkey") }
+    let now = now_secs()
+    let jitter = (std.sys.Random.bytes(4u64) catch { std.os.Errno { .. } => [] })
+    let offset: u64 = 0
+    if jitter.len() == 4 {
+        offset = ((jitter[0].to_u64() << 24) | (jitter[1].to_u64() << 16) | (jitter[2].to_u64() << 8) | jitter[3].to_u64()) % hoot.nip17.WRAP_JITTER_SECS
+    }
+    let wrap_created = if now > offset { now - offset } else { now }
+    let wrapped = try {
+        hoot.nip17.wrap(sk, recipient, text, now, hoot.nip17.random_key(), wrap_created)?
+    } catch {
+        hoot.nip17.DmError.BadText => return fail_with("The message must be 1 to 65535 bytes."),
+        _ => return fail_with("Could not build the private message."),
+    }
+    if publish_and_report(wrapped, relays, "DM") { 0 } else { fail_with("Sending DM failed: no relay accepted it.") }
+}
+
+/// `-replies <id>`: replies (kind 1) and reactions (kind 7) to an event.
+priv fn show_replies(ref: str, relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let id = resolve_event_id(ref)
+    if id.len() != 64 { return fail_with("Invalid -replies: expected a note1…, nevent1… or 64-character hex id") }
+    let filter = hoot.relay.Filter { kinds: [1, 7], e: [id.clone()], limit: Option.Some(50u64) }
+    let events = hoot.relay.query(relays, [filter], QUERY_TIMEOUT_MS)
+    hoot.prompt.out("Replies and reactions to event ${id}:\n")
+    print_events(events)
+    0
+}
+
+/// `-register-handler "kinds"`: announce hoot as a NIP-89 handler.
+priv fn register_handler(kinds: str, args: hoot.cli.Args, sk: [u8], relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let list: Vec<u64> = []
+    for part in kinds.split(",") {
+        let parsed = std.num.parse_u64(part.trim()) ?? 0u64
+        if parsed == 0 { return fail_with("Invalid kind: ${part}") }
+        list.push(parsed)
+    }
+    let .Some(url_view) = args.url_template else { return fail_with("-url-template is required for handler registration") }
+    let url = url_view.clone()
+    let platform = args.platform ?? "web"
+    let ev = hoot.nip89.handler_event(list, [(platform.clone(), url)], now_secs())
+    let .Some(sig) = signed(ev, sk) else { return fail_with("Failed to sign the handler registration.") }
+    if publish_and_report(sig, relays, "handler registration") { 0 } else { fail_with("Failed to register handler: no relay accepted it.") }
+}
+
+/// `-recommend "pk:d:kind"`: publish a NIP-89 recommendation.
+priv fn recommend(spec: str, args: hoot.cli.Args, sk: [u8], relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let parts = spec.split(":")
+    if parts.len() != 3 { return fail_with("Invalid recommend format. Use: pubkey:d-identifier:kind") }
+    let kind = std.num.parse_u64(parts[2].trim()) ?? 0u64
+    if kind == 0 { return fail_with("Invalid kind: ${parts[2]}") }
+    let hint = if relays.len() > 0 { relays[0].clone() } else { "" }
+    let platform = args.platform ?? "web"
+    let ev = hoot.nip89.recommendation_event(parts[0].clone(), parts[1].clone(), kind, hint, platform.clone(), now_secs())
+    let .Some(sig) = signed(ev, sk) else { return fail_with("Failed to sign the recommendation.") }
+    if publish_and_report(sig, relays, "app recommendation") { 0 } else { fail_with("Failed to publish recommendation: no relay accepted it.") }
+}
+
+/// `-find-handlers <kind>`: list the NIP-89 handlers announced for `kind`.
+priv fn find_handlers(kind: u64, relays: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let events = hoot.relay.query(relays, [hoot.nip89.handler_filter(kind)], QUERY_TIMEOUT_MS)
+    let handlers = hoot.nip89.parse_handlers(events)
+    if handlers.len() == 0 {
+        hoot.prompt.out("No handlers found for kind ${kind}\n")
+        return 0
+    }
+    hoot.prompt.out("Found ${handlers.len()} handlers for kind ${kind}:\n")
+    for h in handlers {
+        hoot.prompt.out("PubKey: ${h.pubkey}\n")
+        let kinds = ""
+        for k in h.supported_kinds {
+            std.text.push_u64(mut kinds, k)
+            kinds.push(" ")
+        }
+        hoot.prompt.out("  Supported kinds: ${kinds}\n")
+        for p in h.platforms {
+            hoot.prompt.out("  - ${p.0}: ${p.1}\n")
+        }
+        hoot.prompt.out("\n")
+    }
+    0
+}
+
+/// The saved wallet connection, or an exit code after reporting why there is none.
+priv fn wallet() -> Option<hoot.nwc.Connection>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let uri = match try { hoot.store.load_nwc()? } {
+        .Ok(value) => value,
+        .Err(_) => {
+            hoot.prompt.note("No wallet connected: run: hoot -nwc \"nostr+walletconnect://...\"")
+            return .None
+        },
+    }
+    try {
+        .Some(hoot.nwc.parse_uri(uri)?)
+    } catch {
+        _ => {
+            hoot.prompt.note("The saved wallet connection string is malformed; run: hoot -nwc \"...\"")
+            .None
+        },
+    }
+}
+
+/// `-tip <sats> -user <who>`: pay a Lightning address, npub or hex pubkey.
+priv fn send_tip(args: hoot.cli.Args, amount: u64) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls,
+            std.tasks.Tasks, http.Client } {
+    let .Some(user) = args.user else { return fail_with("Please specify who to tip with -user (lightning address, npub or hex pubkey)") }
+    let .Some(conn) = wallet() else { return 1 }
+    let relays = relays_for(args)
+    let lud16 = if user.contains("@") {
+        user.clone()
+    } else {
+        let pubkey = resolve_pubkey(user)
+        if pubkey.len() != 64 { return fail_with("Invalid -user: expected a Lightning address, an npub or a 64-character hex pubkey") }
+        hoot.nwc.lightning_address(pubkey, relays)
+    }
+    if lud16.len() == 0 { return fail_with("That account has no Lightning address") }
+    let payment = try {
+        hoot.nwc.tip(conn, lud16, amount, now_secs(), QUERY_TIMEOUT_MS)?
+    } catch {
+        err => {
+            let message = ""
+            err.show(mut message)
+            return fail_with("Tip failed: ${message}")
+        },
+    }
+    hoot.prompt.out("Paid ${amount} sats to ${lud16}\n")
+    if payment.preimage.len() > 0 { hoot.prompt.out("Preimage: ${payment.preimage}\n") }
+    0
+}
+
+/// `-zap <sats> -user <npub|hex>`: send a signed NIP-57 zap.
+priv fn send_zap(args: hoot.cli.Args, amount: u64, sk: [u8], relays: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls,
+            std.tasks.Tasks, http.Client } {
+    let .Some(user) = args.user else { return fail_with("Please specify who to zap with -user (npub or hex pubkey)") }
+    if user.contains("@") { return fail_with("Zap requires an npub or hex pubkey (use -tip for a Lightning address)") }
+    let recipient = resolve_pubkey(user)
+    if recipient.len() != 64 { return fail_with("Invalid -user for -zap: expected an npub or a 64-character hex pubkey") }
+    let event_id = if args.event is .Some(ref) { resolve_event_id(ref) } else { "" }
+    if args.event is .Some(_) && event_id.len() != 64 { return fail_with("Invalid -event: expected a note1…, nevent1… or 64-character hex id") }
+    let comment = args.comment ?? ""
+    let .Some(conn) = wallet() else { return 1 }
+    let payment = try {
+        hoot.nwc.zap(conn, sk, recipient, event_id, amount, comment, relays, now_secs(), QUERY_TIMEOUT_MS)?
+    } catch {
+        err => {
+            let message = ""
+            err.show(mut message)
+            return fail_with("Zap failed: ${message}")
+        },
+    }
+    hoot.prompt.out("Zapped ${amount} sats to ${short_key(recipient)}\n")
+    if !payment.zapped { hoot.prompt.out("(their address doesn't support zaps, so it was sent as a plain tip)\n") }
+    if payment.preimage.len() > 0 { hoot.prompt.out("Preimage: ${payment.preimage}\n") }
+    0
+}

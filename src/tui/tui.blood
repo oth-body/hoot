@@ -1,0 +1,235 @@
+namespace hoot.tui
+
+// The full-screen application: home, feed, direct messages, composing and relays.
+
+/// Which screen is showing.
+@derive(Copy, std.Eq)
+pub enum Screen {
+    Home,
+    Feed,
+    Dms,
+    Post,
+    Relays,
+}
+
+/// Messages the widgets emit.
+@derive(Copy)
+pub enum Msg {
+    GoHome,
+    GoFeed,
+    GoDms,
+    GoPost,
+    GoRelays,
+    Refresh,
+    ToggleFollowing,
+    Publish,
+    Quit,
+}
+
+/// Everything the screens draw and the key handlers change.
+pub struct State {
+    pub screen: Screen = Screen.Home
+    pub name: str = ""
+    pub npub: str = ""
+    pub pubkey: str = ""
+    pub status: str = ""
+    pub feed: Vec<hoot.event.Event> = []
+    pub feed_selected: u64 = 0
+    pub following: bool = false
+    pub dms: Vec<hoot.nip17.DirectMessage> = []
+    pub relays: Vec<str> = []
+    pub input: tui.TextInputState = tui.TextInputState.multiline()
+    pub secret: Option<[u8; 32]> = Option.None
+    /// Set when the current screen needs to load from relays; the app clears it after loading.
+    pub reload: bool = false
+}
+
+/// The first eight characters of a hex key.
+pub fn short_key(hex: str) -> str {
+    if hex.len() < 8 { return hex.clone() }
+    hex[0..8].clone()
+}
+
+/// One post as a single line of text.
+pub fn post_line(ev: hoot.event.Event) -> str {
+    let first = ev.content.split("\n")[0].clone()
+    "${short_key(ev.pubkey)}  ${first}"
+}
+
+/// The direct messages, newest first.
+pub fn sorted_dms(dms: Vec<hoot.nip17.DirectMessage>) -> Vec<hoot.nip17.DirectMessage> {
+    let out: Vec<hoot.nip17.DirectMessage> = []
+    for m in dms { out.push(m.clone()) }
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1].created_at < cur.created_at {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+/// The title line of the current screen.
+pub fn screen_title(s: State) -> str {
+    match s.screen {
+        .Home => "hoot",
+        .Feed => if s.following { "feed: following" } else { "feed: global" },
+        .Dms => "direct messages",
+        .Post => "new note",
+        .Relays => "relays",
+    }
+}
+
+/// The key hints for the current screen.
+pub fn screen_hints(s: State) -> str {
+    match s.screen {
+        .Home => "p post  f feed  d dms  r relays  q quit",
+        .Feed => "j/k move  g global/following  r refresh  Esc back",
+        .Dms => "r refresh  Esc back",
+        .Post => "Ctrl+D publish  Esc back",
+        .Relays => "Esc back",
+    }
+}
+
+fn draw_home(s: State, mut v: tui.View<Msg>) {
+    if s.npub.len() > 0 {
+        v.text("Signed in as ${s.name}", .{ bold: true })
+        v.text_untrusted(s.npub, .{ dim: true })
+    } else {
+        v.text("No key stored. Run: hoot -s -k <nsec>", .{ bold: true })
+    }
+    v.spacer(.Fill, .Fixed { cells: 1 })
+    v.button("post", "Post a note", .GoPost)
+    v.button("feed", "Feed", .GoFeed)
+    v.button("dms", "Direct messages", .GoDms)
+    v.button("relays", "Relays", .GoRelays)
+    v.button("quit", "Quit", .Quit)
+}
+
+fn draw_feed(s: State, mut v: tui.View<Msg>) {
+    if s.feed.len() == 0 {
+        v.text("No posts yet.", .{ dim: true })
+        return
+    }
+    for i in 0..s.feed.len() {
+        let line = post_line(s.feed[i])
+        if i == s.feed_selected {
+            v.text_untrusted("> ${line}", .{ bold: true })
+        } else {
+            v.text_untrusted("  ${line}", .{ dim: true })
+        }
+    }
+}
+
+fn draw_dms(s: State, mut v: tui.View<Msg>) {
+    let msgs = sorted_dms(s.dms)
+    if msgs.len() == 0 {
+        v.text("No direct messages yet.", .{ dim: true })
+        return
+    }
+    for m in msgs {
+        v.text_untrusted("${short_key(m.sender)} (${m.created_at}): ${m.content}", .{})
+    }
+}
+
+fn draw_relays(s: State, mut v: tui.View<Msg>) {
+    if s.relays.len() == 0 {
+        v.text("No relays configured.", .{ dim: true })
+        return
+    }
+    for r in s.relays {
+        v.text_untrusted("- ${r}", .{})
+    }
+}
+
+/// Draws the whole frame.
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text(screen_title(s), .{ bold: true })
+        v.spacer(.Fill, .Fixed { cells: 1 })
+        match s.screen {
+            .Home => draw_home(s, mut v),
+            .Feed => draw_feed(s, mut v),
+            .Dms => draw_dms(s, mut v),
+            .Post => {
+                tui.text_input(mut v, "compose", mut s.input, "Say something", tui.TextInputOptions {})
+                v.spacer(.Fill, .Fixed { cells: 1 })
+                v.button("publish", "Publish", .Publish)
+            },
+            .Relays => draw_relays(s, mut v),
+        }
+        v.spacer(.Fill, .Fixed { cells: 1 })
+        v.text(screen_hints(s), .{ dim: true })
+        if s.status.len() > 0 { v.text(s.status, .{ dim: true }) }
+    }
+}
+
+/// True when `ev` is the key that types `c`.
+fn is_key(ev: terminal.Event, c: u32) -> bool {
+    ev.types(c)
+}
+
+/// Applies one terminal event to `s` and returns the action to take.
+pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    if ev is .Key { code, mods, kind, .. } {
+        if code == 3u32 { return .Quit }
+        if s.screen == .Post {
+            if code == 4u32 && (mods & terminal.MOD_CTRL) != 0 { return .None }
+            if code == 27u32 { s.screen = .Home; return .Redraw }
+            let key = tui.KeyEvent { code: code, mods: mods, kind: kind }
+            let _ = s.input.handle_key(key)
+            return .Redraw
+        }
+        if code == 27u32 {
+            s.screen = .Home
+            return .Redraw
+        }
+        if s.screen == .Home {
+            if is_key(ev, 113u32) { return .Quit }
+            if is_key(ev, 112u32) { s.screen = .Post; return .Redraw }
+            if is_key(ev, 102u32) { s.screen = .Feed; s.reload = true; return .Redraw }
+            if is_key(ev, 100u32) { s.screen = .Dms; s.reload = true; return .Redraw }
+            if is_key(ev, 114u32) { s.screen = .Relays; s.reload = true; return .Redraw }
+        }
+        if s.screen == .Feed || s.screen == .Dms {
+            if is_key(ev, 114u32) { s.reload = true; return .Redraw }
+        }
+        if s.screen == .Feed && is_key(ev, 103u32) {
+            s.following = !s.following
+            s.reload = true
+            return .Redraw
+        }
+        if s.screen == .Feed {
+            if is_key(ev, 106u32) || code == terminal.KEY_DOWN {
+                if s.feed_selected + 1 < s.feed.len() { s.feed_selected += 1 }
+                return .Redraw
+            }
+            if is_key(ev, 107u32) || code == terminal.KEY_UP {
+                if s.feed_selected > 0 { s.feed_selected -= 1 }
+                return .Redraw
+            }
+        }
+    }
+    .None
+}
+
+/// Applies one widget message to `s`.
+pub fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .GoHome => s.screen = .Home,
+        .GoFeed => { s.screen = .Feed; s.reload = true },
+        .GoDms => { s.screen = .Dms; s.reload = true },
+        .GoPost => s.screen = .Post,
+        .GoRelays => { s.screen = .Relays; s.reload = true },
+        .Refresh => s.reload = true,
+        .ToggleFollowing => { s.following = !s.following; s.reload = true },
+        .Publish => (),
+        .Quit => return .Quit,
+    }
+    .Redraw
+}

@@ -1,0 +1,154 @@
+namespace hoot.tui
+
+// The live application: builds the state from the saved profile, then runs the `pkg/tui` loop.
+
+/// How long a screen may spend loading from relays, in milliseconds.
+priv const LOAD_TIMEOUT_MS: u64 = 10_000
+
+/// The state to start with: the default profile, unlocked, or an empty home screen when no key is
+/// stored.
+pub fn initial_state() -> State
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let s = State {}
+    let profile = hoot.store.default_profile()
+    if profile is .Some(me) {
+        let password = hoot.prompt.password()
+        let unlocked: Option<[u8; 32]> = try { Option.Some(hoot.store.unlock(me.id, password)?) } catch { _ => Option.None }
+        if unlocked is .Some(sk) {
+            s.secret = Option.Some(sk)
+            s.name = me.name.clone()
+            s.pubkey = me.pubkey.clone()
+            s.npub = hoot.nip19.npub_encode(me.pubkey)
+            s.status = ""
+        } else {
+            s.status = "Wrong password: press q and run: hoot -s -k <nsec> to store a key again"
+        }
+    }
+    s.relays = hoot.store.relay_list()
+    s
+}
+
+/// Loads whatever the current screen shows.
+pub fn load_current(mut s: State)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let relays = hoot.store.relay_list()
+    match s.screen {
+        .Feed => {
+            s.status = "Loading feed…"
+            let authors: Vec<str> = []
+            if s.following && s.pubkey.len() == 64 {
+                let contacts = hoot.relay.query(relays, [hoot.relay.Filter { authors: [s.pubkey.clone()], kinds: [3], limit: Option.Some(1u64) }], LOAD_TIMEOUT_MS)
+                if contacts.len() > 0 {
+                    for tag in contacts[0].tags {
+                        if tag.len() > 1 && tag[0] == "p" && authors.len() < 500 {
+                            authors.push(tag[1].clone())
+                        }
+                    }
+                }
+                if authors.len() == 0 { s.status = "You follow nobody yet: showing the global feed" }
+            }
+            let filter = hoot.relay.Filter { authors: authors, kinds: [1], limit: Option.Some(40u64) }
+            let found = hoot.relay.query(relays, [filter], LOAD_TIMEOUT_MS)
+            s.feed = hoot.commands.newest_first(found)
+            s.feed_selected = 0
+            if s.feed.len() == 0 { s.status = "No posts." } else if s.status == "Loading feed…" { s.status = "" }
+        },
+        .Dms => {
+            s.status = "Loading messages…"
+            let msgs: Vec<hoot.nip17.DirectMessage> = []
+            if s.secret is .Some(sk) && s.pubkey.len() == 64 {
+                let wraps = hoot.relay.query(relays, [hoot.nip17.inbox_filter(s.pubkey, 50u64)], LOAD_TIMEOUT_MS)
+                for w in wraps {
+                    if hoot.nip17.unwrap(sk, w) is .Some(m) { msgs.push(m) }
+                }
+            }
+            s.dms = msgs
+            s.status = if s.dms.len() == 0 { "No messages." } else { "" }
+        },
+        .Relays => {
+            s.relays = relays
+            s.status = ""
+        },
+        _ => s.status = s.status,
+    }
+}
+
+/// Signs and publishes the composed note, then reports what happened.
+pub fn publish_composed(mut s: State)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let text = s.input.text()
+    if text.len() == 0 {
+        s.status = "Nothing to publish."
+        return
+    }
+    if s.secret is .None {
+        s.status = "No key: run: hoot -s -k <nsec>"
+        return
+    }
+    let .Some(sk) = s.secret else { return }
+    let ev = hoot.event.Event {
+        created_at: hoot.commands.now_secs()
+        kind: 1
+        tags: hoot.event.hashtag_tags(text)
+        content: text.clone()
+    }
+    let signed: Option<hoot.event.Event> = try { Option.Some(hoot.sign.sign(ev, sk)?) } catch { _ => Option.None }
+    if signed is .None {
+        s.status = "Could not sign the note."
+        return
+    }
+    let .Some(event) = signed else { return }
+    let results = hoot.relay.publish(hoot.store.relay_list(), event, LOAD_TIMEOUT_MS)
+    let accepted: u64 = 0
+    for r in results {
+        if r.1 { accepted += 1 }
+    }
+    if accepted > 0 {
+        s.status = "Published to ${accepted} relay(s)."
+        s.input.clear()
+        s.screen = .Home
+    } else {
+        s.status = "No relay accepted the note."
+    }
+}
+
+/// Runs the full-screen application until the user quits.
+pub fn run() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+            std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls,
+            std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let state = initial_state()
+    let config = tui.RunConfig { title: "hoot" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw(mut s, mut v) },
+        { mut s, move msg => {
+            let publish = msg is .Publish
+            let action = update(mut s, msg)
+            if publish { publish_composed(mut s) }
+            if s.reload {
+                s.reload = false
+                load_current(mut s)
+            }
+            action
+        } },
+        { mut s, ev, rx => {
+            let action = on_event(mut s, ev, rx)
+            if s.reload {
+                s.reload = false
+                load_current(mut s)
+            }
+            action
+        } },
+    )
+    if status == 0 { 0 } else { 1 }
+}

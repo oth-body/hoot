@@ -1,0 +1,48 @@
+namespace hoot.event
+
+test "a real relay event hashes to its own id" {
+    let raw = "{\"kind\":1,\"created_at\":1846022400,\"tags\":[[\"e\",\"d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68\",\"\",\"mention\"],[\"t\",\"state-legislation\"]],\"content\":\"Georgia SB 160: Effective Date\\n\\n#statelegislation #ga\",\"pubkey\":\"a0ea9cb0d8507865a1253a6c80941a6d425e4ff9de3c43447e783a74ee7d5032\",\"sig\":\"00\",\"id\":\"5e36bd36a77480ecf13ef47696dbee386b04bb2e969409243d108bc32f40f323\"}"
+    let ev = std.json.decode<Event>(raw)?
+    assert canonical(ev) == "[0,\"a0ea9cb0d8507865a1253a6c80941a6d425e4ff9de3c43447e783a74ee7d5032\",1846022400,1,[[\"e\",\"d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68\",\"\",\"mention\"],[\"t\",\"state-legislation\"]],\"Georgia SB 160: Effective Date\\n\\n#statelegislation #ga\"]"
+    assert compute_id(ev) == "5e36bd36a77480ecf13ef47696dbee386b04bb2e969409243d108bc32f40f323"
+    assert id_matches(ev)
+}
+
+test "canonical form escapes quotes and backslashes" {
+    let ev = Event { pubkey: "ab", created_at: 1, kind: 1, tags: [["t", "x"]], content: "say \"hi\" \\ done" }
+    assert canonical(ev) == "[0,\"ab\",1,1,[[\"t\",\"x\"]],\"say \\\"hi\\\" \\\\ done\"]"
+}
+
+test "compute_id is 64 lowercase hex characters" {
+    let ev = Event { pubkey: "ab", created_at: 1, kind: 1, content: "x" }
+    let id = compute_id(ev)
+    assert id.len() == 64
+    assert id == std.text.ascii_lower_str(id)
+}
+
+test "tag helpers read the first value and every value" {
+    let ev = Event { tags: [["e", "one"], ["p", "peer"], ["e", "two"]] }
+    assert tag_value(ev, "e") == Option.Some("one")
+    assert tag_value(ev, "p") == Option.Some("peer")
+    assert tag_value(ev, "x") is Option.None
+    assert tag_values(ev, "e") == ["one", "two"]
+}
+
+test "hashtag tags are lowercased and de-duplicated" {
+    let tags = hashtag_tags("gm #Nostr and #nostr and #a1_b, not # and #")
+    assert tags == [["t", "nostr"], ["t", "a1_b"]]
+}
+
+test "an event round-trips through JSON" {
+    let ev = Event {
+        id: "aa"
+        pubkey: "bb"
+        created_at: 7
+        kind: 1
+        tags: [["t", "x"]]
+        content: "hi"
+        sig: "cc"
+    }
+    let back = std.json.decode<Event>(std.json.encode(ev))?
+    assert back == ev
+}

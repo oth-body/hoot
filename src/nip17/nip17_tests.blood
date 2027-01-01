@@ -1,0 +1,87 @@
+namespace hoot.nip17
+
+priv fn key_from_u64(n: u64) -> [u8; 32] {
+    let sk: [u8; 32] = [0u8; 32]
+    sk[31] = n.to_u8()
+    sk
+}
+
+priv fn sender_key() -> [u8; 32] {
+    key_from_u64(11u64)
+}
+
+priv fn recipient_key() -> [u8; 32] {
+    key_from_u64(22u64)
+}
+
+priv fn ephemeral_key() -> [u8; 32] {
+    key_from_u64(33u64)
+}
+
+test "a gift wrap round-trips to the recipient" {
+    provide { std.sys.Host } {
+        let sk = sender_key()
+        let recipient = hoot.sign.pubkey_hex(recipient_key())?
+        let wrapped = wrap(sk, recipient, "hello over nostr", 1_700_000_000u64, ephemeral_key(), 1_699_000_000u64)?
+        assert wrapped.kind == GIFT_WRAP_KIND
+        assert hoot.sign.verify(wrapped)
+        assert hoot.event.tag_value(wrapped, "p") == Option.Some(recipient)
+        // The outer event is signed by the throwaway key, not the sender.
+        assert wrapped.pubkey != hoot.sign.pubkey_hex(sk)?
+
+        let dm = unwrap(recipient_key(), wrapped)
+        if dm is .Some(msg) {
+            assert msg.content == "hello over nostr"
+            assert msg.sender == hoot.sign.pubkey_hex(sk)?
+            assert msg.created_at == 1_700_000_000u64
+            assert msg.wrap_id == wrapped.id
+        } else {
+            assert false
+        }
+    }
+}
+
+test "the sender cannot read their own wrap" {
+    provide { std.sys.Host } {
+        let sk = sender_key()
+        let recipient = hoot.sign.pubkey_hex(recipient_key())?
+        let wrapped = wrap(sk, recipient, "for your eyes only", 1u64, ephemeral_key(), 1u64)?
+        assert unwrap(sk, wrapped) is .None
+    }
+}
+
+test "a wrap for someone else is not readable" {
+    provide { std.sys.Host } {
+        let sk = sender_key()
+        let recipient = hoot.sign.pubkey_hex(recipient_key())?
+        let wrapped = wrap(sk, recipient, "not for you", 1u64, ephemeral_key(), 1u64)?
+        assert unwrap(key_from_u64(44u64), wrapped) is .None
+    }
+}
+
+test "a tampered wrap is rejected" {
+    provide { std.sys.Host } {
+        let sk = sender_key()
+        let recipient = hoot.sign.pubkey_hex(recipient_key())?
+        let wrapped = wrap(sk, recipient, "tamper me", 1u64, ephemeral_key(), 1u64)?
+        let tampered = wrapped.content.clone()
+        tampered.push("x")
+        let edited = hoot.event.Event { content: tampered, ..wrapped }
+        assert unwrap(recipient_key(), edited) is .None
+    }
+}
+
+test "empty text and a bad recipient are rejected" {
+    provide { std.sys.Host } {
+        let recipient = hoot.sign.pubkey_hex(recipient_key())?
+        let empty = try wrap(sender_key(), recipient, "", 1u64, ephemeral_key(), 1u64)
+        assert empty is .Err(.BadText)
+        let bad = try wrap(sender_key(), "nothex", "hi", 1u64, ephemeral_key(), 1u64)
+        assert bad is .Err(.BadRecipient)
+    }
+}
+
+test "the inbox filter asks for gift wraps addressed to me" {
+    let f = inbox_filter("aa", 50u64)
+    assert hoot.relay.filter_json(f) == "{\"kinds\":[1059],\"#p\":[\"aa\"],\"limit\":50}"
+}

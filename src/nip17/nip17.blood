@@ -1,0 +1,211 @@
+namespace hoot.nip17
+
+// NIP-17 private direct messages: a kind 14 rumor, sealed in a kind 13 event, then gift-wrapped
+// in a kind 1059 event signed by a throwaway key so the relay cannot see who sent it.
+//
+// Legacy NIP-04 messages are not read: they need AES-256-CBC, which Blood's standard library
+// does not expose.
+
+/// The kind of the inner, unsigned message.
+pub const RUMOR_KIND: u64 = 14
+/// The kind of the sealed message (NIP-44 encrypted rumor, signed by the sender).
+pub const SEAL_KIND: u64 = 13
+/// The kind of the gift wrap (NIP-44 encrypted seal, signed by a throwaway key).
+pub const GIFT_WRAP_KIND: u64 = 1059
+
+/// How far back a gift wrap's `created_at` may be shuffled, in seconds (two days).
+pub const WRAP_JITTER_SECS: u64 = 172_800
+
+pub enum DmError {
+    /// The secret key is not usable.
+    BadKey,
+    /// The recipient public key is not 32 bytes of hex.
+    BadRecipient,
+    /// The message text is empty or too long for NIP-44.
+    BadText,
+    /// A NIP-44 payload could not be produced or read.
+    Crypto,
+    /// An event could not be signed.
+    Sign,
+}
+
+impl std.Show for DmError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadKey => s.push("secret key is not usable"),
+            .BadRecipient => s.push("recipient public key must be 64 hex characters"),
+            .BadText => s.push("message must be 1 to 65535 bytes"),
+            .Crypto => s.push("message could not be encrypted or decrypted"),
+            .Sign => s.push("message could not be signed"),
+        }
+    }
+}
+
+/// One decrypted private message.
+pub struct DirectMessage {
+    /// The rumor's id.
+    pub id: str
+    /// The sender's hex public key.
+    pub sender: str
+    /// The rumor's `created_at`.
+    pub created_at: u64
+    /// The message text.
+    pub content: str
+    /// The id of the gift wrap it arrived in.
+    pub wrap_id: str
+}
+
+/// A random usable secp256k1 secret key.
+pub fn random_key() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0u8; 32]
+    for _ in 0..16 {
+        let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+            std.os.Errno { .. } => [],
+        }
+        if raw.len() != 32 { continue }
+        for i in 0..32 { out[i] = raw[i] }
+        if hoot.secp256k1.seckey_is_valid(out) { return out }
+    }
+    out
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn conversation(sk: [u8], peer_hex: str) -> [u8; 32] fails { DmError } {
+    let peer = hex_bytes(peer_hex)
+    if peer.len() != 32 { fail DmError.BadRecipient }
+    try {
+        hoot.nip44.conversation_key(sk, peer)?
+    } catch {
+        _ => fail DmError.Crypto,
+    }
+}
+
+priv fn seal_text(key: [u8; 32], text: str) -> str needs { std.sys.Random } fails { DmError } {
+    try {
+        hoot.nip44.encrypt(key, text, hoot.nip44.random_nonce())?
+    } catch {
+        hoot.nip44.Nip44Error.TooLong => fail DmError.BadText,
+        _ => fail DmError.Crypto,
+    }
+}
+
+priv fn open_text(key: [u8; 32], payload: str) -> str fails { DmError } {
+    try {
+        hoot.nip44.decrypt(key, payload)?
+    } catch {
+        _ => fail DmError.Crypto,
+    }
+}
+
+priv fn sign_event(move ev: hoot.event.Event, sk: [u8]) -> hoot.event.Event fails { DmError } {
+    try {
+        hoot.sign.sign(move ev, sk)?
+    } catch {
+        _ => fail DmError.Sign,
+    }
+}
+
+/// The unsigned kind 14 rumor for `text` from `sender_hex` to `recipient_hex`.
+pub fn rumor(sender_hex: str, recipient_hex: str, text: str, created_at: u64) -> hoot.event.Event {
+    let ev = hoot.event.Event {
+        pubkey: sender_hex.clone()
+        created_at: created_at
+        kind: RUMOR_KIND
+        tags: [["p", recipient_hex.clone()]]
+        content: text.clone()
+    }
+    hoot.event.with_id(ev)
+}
+
+/// The gift-wrapped (kind 1059) event carrying `text` from `sk` to `recipient_hex`.
+///
+/// `ephemeral_sk` is the throwaway key that signs the outer event; `wrap_created_at` is the outer
+/// event's timestamp, which callers shuffle backwards so the relay cannot correlate it with the
+/// real send time.
+pub fn wrap(sk: [u8], recipient_hex: str, text: str, created_at: u64, ephemeral_sk: [u8; 32], wrap_created_at: u64)
+    -> hoot.event.Event needs { std.sys.Random } fails { DmError } {
+    if text.len() == 0 { fail DmError.BadText }
+    let sender_hex = try {
+        hoot.sign.pubkey_hex(sk)?
+    } catch {
+        _ => fail DmError.BadKey,
+    }
+    let inner = rumor(sender_hex, recipient_hex, text, created_at)
+    let seal_key = conversation(sk, recipient_hex)?
+    let seal = hoot.event.Event {
+        pubkey: sender_hex
+        created_at: created_at
+        kind: SEAL_KIND
+        content: seal_text(seal_key, std.json.encode(inner))?
+    }
+    let signed_seal = sign_event(seal, sk)?
+    let ephemeral_hex = try {
+        hoot.sign.pubkey_hex(ephemeral_sk)?
+    } catch {
+        _ => fail DmError.BadKey,
+    }
+    let wrap_key = conversation(ephemeral_sk, recipient_hex)?
+    let outer = hoot.event.Event {
+        pubkey: ephemeral_hex
+        created_at: wrap_created_at
+        kind: GIFT_WRAP_KIND
+        tags: [["p", recipient_hex.clone()]]
+        content: seal_text(wrap_key, std.json.encode(signed_seal))?
+    }
+    sign_event(outer, ephemeral_sk)?
+}
+
+/// The message inside the gift wrap `wrap_ev`, when it is addressed to `sk` and decrypts.
+/// Returns `.None` for anything that is not a readable wrap for this key.
+pub fn unwrap(sk: [u8], wrap_ev: hoot.event.Event) -> Option<DirectMessage> {
+    if wrap_ev.kind != GIFT_WRAP_KIND { return .None }
+    let me = try {
+        hoot.sign.pubkey_hex(sk)?
+    } catch {
+        _ => return .None,
+    }
+    if hoot.event.tag_value(wrap_ev, "p") != .Some(me) { return .None }
+    let seal_json = try {
+        open_text(conversation(sk, wrap_ev.pubkey)?, wrap_ev.content)?
+    } catch {
+        _ => return .None,
+    }
+    let seal = try {
+        std.json.decode<hoot.event.Event>(seal_json)?
+    } catch {
+        _ => return .None,
+    }
+    if seal.kind != SEAL_KIND { return .None }
+    if !hoot.sign.verify(seal) { return .None }
+    let rumor_json = try {
+        open_text(conversation(sk, seal.pubkey)?, seal.content)?
+    } catch {
+        _ => return .None,
+    }
+    let inner = try {
+        std.json.decode<hoot.event.Event>(rumor_json)?
+    } catch {
+        _ => return .None,
+    }
+    if inner.kind != RUMOR_KIND { return .None }
+    if inner.pubkey != seal.pubkey { return .None }
+    .Some(DirectMessage {
+        id: inner.id
+        sender: inner.pubkey
+        created_at: inner.created_at
+        content: inner.content
+        wrap_id: wrap_ev.id.clone()
+    })
+}
+
+/// The filter that fetches the gift wraps addressed to `my_pubkey_hex`.
+pub fn inbox_filter(my_pubkey_hex: str, limit: u64) -> hoot.relay.Filter {
+    hoot.relay.Filter {
+        kinds: [GIFT_WRAP_KIND]
+        p: [my_pubkey_hex.clone()]
+        limit: Option.Some(limit)
+    }
+}

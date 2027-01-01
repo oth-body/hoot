@@ -1,0 +1,430 @@
+namespace hoot.nwc
+
+// NIP-47 Nostr Wallet Connect, LNURL-pay and NIP-57 zaps.
+
+/// The kind of a wallet request.
+pub const REQUEST_KIND: u64 = 23194
+/// The kind of a wallet response.
+pub const RESPONSE_KIND: u64 = 23195
+/// The kind of a NIP-57 zap request.
+pub const ZAP_REQUEST_KIND: u64 = 9734
+
+pub enum WalletError {
+    /// The `nostr+walletconnect://` URI is malformed.
+    BadUri,
+    /// No wallet connection is saved.
+    NoWallet,
+    /// An HTTP request failed or answered with an error status.
+    Http,
+    /// The relay connection failed or timed out.
+    Relay,
+    /// A NIP-44 payload could not be produced or read.
+    Crypto,
+    /// The wallet answered with an error or an unusable response.
+    Wallet,
+    /// No invoice came back for the requested amount.
+    NoInvoice,
+    /// The invoice is for a different amount than the one requested.
+    WrongAmount,
+    /// The recipient has no Lightning address.
+    NoLightningAddress,
+}
+
+impl std.Show for WalletError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadUri => s.push("wallet connection string is malformed"),
+            .NoWallet => s.push("no wallet connected: run: hoot -nwc \"nostr+walletconnect://...\""),
+            .Http => s.push("the Lightning address service could not be reached"),
+            .Relay => s.push("the wallet relay could not be reached"),
+            .Crypto => s.push("the wallet message could not be encrypted or decrypted"),
+            .Wallet => s.push("the wallet rejected the payment"),
+            .NoInvoice => s.push("the service did not return an invoice"),
+            .WrongAmount => s.push("the invoice is for a different amount than requested"),
+            .NoLightningAddress => s.push("the recipient has no Lightning address"),
+        }
+    }
+}
+
+/// A saved NIP-47 connection: the wallet's public key, its relay and this client's secret key.
+pub struct Connection {
+    pub wallet_pubkey: str
+    pub relay: str
+    pub secret: [u8; 32]
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+/// Parses a `nostr+walletconnect://<wallet-pubkey>?relay=<url>&secret=<hex>` URI.
+pub fn parse_uri(uri: str) -> Connection fails { WalletError } {
+    let prefix = "nostr+walletconnect://"
+    if !uri.starts_with(prefix) { fail WalletError.BadUri }
+    let rest = uri[prefix.len()..uri.len()].clone()
+    let q = rest.find("?") ?? 0u64
+    if q == 0 { fail WalletError.BadUri }
+    let pubkey = rest[0..q].clone()
+    if pubkey.len() != 64 { fail WalletError.BadUri }
+    let relay = ""
+    let secret = ""
+    let query = rest[(q + 1)..rest.len()].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") ?? 0u64
+        if eq == 0 { continue }
+        let name = part[0..eq].clone()
+        let raw = part[(eq + 1)..part.len()].clone()
+        let value = std.enc.percent_decode_bytes(std.bytes.of_str(raw)) ?? []
+        let text = std.text.from_utf8(value) ?? ""
+        if name == "relay" { relay = text.clone() }
+        if name == "secret" { secret = text.clone() }
+    }
+    if relay.len() == 0 || secret.len() != 64 { fail WalletError.BadUri }
+    let key: [u8; 32] = [0u8; 32]
+    let raw_key = hex_bytes(secret)
+    if raw_key.len() != 32 { fail WalletError.BadUri }
+    for i in 0..32 { key[i] = raw_key[i] }
+    if !hoot.secp256k1.seckey_is_valid(key) { fail WalletError.BadUri }
+    Connection { wallet_pubkey: std.text.ascii_lower_str(pubkey), relay: relay, secret: key }
+}
+
+/// The signed kind 23194 request asking `conn`'s wallet to run `method` with `params_json`.
+pub fn request_event(conn: Connection, method: str, params_json: str, created_at: u64)
+    -> hoot.event.Event needs { std.sys.Random } fails { WalletError } {
+    let client = try {
+        hoot.sign.pubkey_hex(conn.secret)?
+    } catch {
+        _ => fail WalletError.Crypto,
+    }
+    let key = try {
+        hoot.nip44.conversation_key(conn.secret, hex_bytes(conn.wallet_pubkey))?
+    } catch {
+        _ => fail WalletError.Crypto,
+    }
+    let body = "{\"method\":\"${method}\",\"params\":${params_json}}"
+    let content = try {
+        hoot.nip44.encrypt(key, body, hoot.nip44.random_nonce())?
+    } catch {
+        _ => fail WalletError.Crypto,
+    }
+    let ev = hoot.event.Event {
+        pubkey: client
+        created_at: created_at
+        kind: REQUEST_KIND
+        tags: [["p", conn.wallet_pubkey.clone()]]
+        content: content
+    }
+    try {
+        hoot.sign.sign(ev, conn.secret)?
+    } catch {
+        _ => fail WalletError.Crypto,
+    }
+}
+
+/// The preimage the wallet returned for `request`, or `.None` when no usable response arrived.
+pub fn response_preimage(conn: Connection, request: hoot.event.Event, responses: Vec<hoot.event.Event>) -> Option<str> {
+    let key = try {
+        hoot.nip44.conversation_key(conn.secret, hex_bytes(conn.wallet_pubkey))?
+    } catch {
+        _ => return .None,
+    }
+    for ev in responses {
+        if ev.kind != RESPONSE_KIND { continue }
+        if ev.pubkey != conn.wallet_pubkey { continue }
+        if !hoot.sign.verify(ev) { continue }
+        if hoot.event.tag_value(ev, "e") != .Some(request.id.clone()) { continue }
+        let text = try {
+            hoot.nip44.decrypt(key, ev.content)?
+        } catch {
+            _ => continue,
+        }
+        let value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            _ => continue,
+        }
+        let result = try {
+            value.get("result")?
+        } catch {
+            _ => continue,
+        }
+        let preimage = json_str(result, "preimage")
+        if preimage.len() > 0 { return .Some(preimage) }
+    }
+    .None
+}
+
+/// Pays `invoice` through `conn` and returns the payment preimage.
+pub fn pay_invoice(conn: Connection, invoice: str, timeout_ms: u64, created_at: u64) -> str
+    needs { std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
+    fails { WalletError } {
+    let request = request_event(conn, "pay_invoice", "{\"invoice\":\"${invoice}\"}", created_at)?
+    let client = request.pubkey.clone()
+    let filter = hoot.relay.Filter {
+        kinds: [RESPONSE_KIND]
+        p: [client]
+        e: [request.id.clone()]
+        limit: Option.Some(5u64)
+    }
+    let published = hoot.relay.publish([conn.relay.clone()], request, timeout_ms)
+    let accepted = false
+    for r in published {
+        if r.1 { accepted = true }
+    }
+    if !accepted { fail WalletError.Relay }
+    let responses = hoot.relay.query([conn.relay.clone()], [filter], timeout_ms)
+    match response_preimage(conn, request, responses) {
+        .Some(preimage) => preimage,
+        .None => fail WalletError.Wallet,
+    }
+}
+
+/// The LNURL-pay URL for a Lightning address `user@domain`.
+pub fn lnurl_pay_url(lud16: str) -> str {
+    let at = lud16.find("@") ?? 0u64
+    if at == 0 { return "" }
+    let user = lud16[0..at].clone()
+    let domain = lud16[(at + 1)..lud16.len()].clone()
+    "https://${domain}/.well-known/lnurlp/${user}"
+}
+
+/// One LNURL-pay endpoint's parameters.
+pub struct PayEndpoint {
+    pub callback: str
+    pub min_sendable: u64
+    pub max_sendable: u64
+    pub allows_nostr: bool
+    pub nostr_pubkey: str
+}
+
+/// `text` as a JSON value, or `.None` when it is not JSON.
+priv fn json_value(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// The string field `name` of `value`, or "".
+priv fn json_str(value: std.json.Value, name: str) -> str {
+    let field = try {
+        value.get(name)?
+    } catch {
+        _ => return "",
+    }
+    field.as_str() ?? ""
+}
+
+/// The unsigned integer field `name` of `value`, or 0.
+priv fn json_u64(value: std.json.Value, name: str) -> u64 {
+    let field = try {
+        value.get(name)?
+    } catch {
+        _ => return 0u64,
+    }
+    field.as_u64() ?? 0u64
+}
+
+/// The boolean field `name` of `value`, or false.
+priv fn json_bool(value: std.json.Value, name: str) -> bool {
+    let field = try {
+        value.get(name)?
+    } catch {
+        _ => return false,
+    }
+    field.as_bool() ?? false
+}
+
+/// One HTTP GET, returning the response body.
+pub fn http_get(url: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
+    fails { WalletError } {
+    let req = http.ClientRequest.get(url)
+    let resp = try {
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        _ => fail WalletError.Http,
+    }
+    if !resp.is_ok() { fail WalletError.Http }
+    try {
+        resp.text()?
+    } catch {
+        _ => fail WalletError.Http,
+    }
+}
+
+/// Reads the LNURL-pay parameters at `url`.
+pub fn fetch_pay_endpoint(url: str) -> PayEndpoint
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
+    fails { WalletError } {
+    if url.len() == 0 { fail WalletError.NoLightningAddress }
+    let body = http_get(url)?
+    let .Some(value) = json_value(body) else { fail WalletError.Http }
+    let callback = json_str(value, "callback")
+    if callback.len() == 0 { fail WalletError.Http }
+    PayEndpoint {
+        callback: callback
+        min_sendable: json_u64(value, "minSendable")
+        max_sendable: json_u64(value, "maxSendable")
+        allows_nostr: json_bool(value, "allowsNostr")
+        nostr_pubkey: json_str(value, "nostrPubkey")
+    }
+}
+
+/// Asks `endpoint` for an invoice of `amount_msats`. When `zap_request_json` is given it is sent
+/// as the `nostr` parameter so the service can publish the NIP-57 zap request.
+pub fn fetch_invoice(endpoint: PayEndpoint, amount_msats: u64, zap_request_json: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
+    fails { WalletError } {
+    if endpoint.max_sendable > 0 && (amount_msats < endpoint.min_sendable || amount_msats > endpoint.max_sendable) {
+        fail WalletError.NoInvoice
+    }
+    let sep = if endpoint.callback.contains("?") { "&" } else { "?" }
+    let url = "${endpoint.callback}${sep}amount=${amount_msats}"
+    let full = if zap_request_json.len() > 0 {
+        let encoded = std.enc.percent_encode(std.bytes.of_str(zap_request_json), std.enc.PercentSet.Query)
+        "${url}&nostr=${encoded}"
+    } else {
+        url.clone()
+    }
+    let body = http_get(full)?
+    let .Some(value) = json_value(body) else { fail WalletError.NoInvoice }
+    let invoice = json_str(value, "pr")
+    if invoice.len() == 0 { fail WalletError.NoInvoice }
+    invoice
+}
+
+/// The amount of a BOLT11 invoice in millisatoshis, read from its human-readable prefix, or
+/// `.None` when the invoice carries no amount.
+pub fn invoice_amount_msats(invoice: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(invoice)
+    if !lower.starts_with("ln") { return .None }
+    // The bech32 separator is the last `1` before the data part.
+    let hrp_end: u64 = 0
+    for i in 0..lower.len() {
+        if lower.byte(i) == 49u8 { hrp_end = i }
+    }
+    if hrp_end == 0 { return .None }
+    let hrp = lower[2..hrp_end].clone()
+    // Strip the network prefix (bc, tb, bcrt).
+    let body = if hrp.starts_with("bcrt") {
+        hrp[4..hrp.len()].clone()
+    } else if hrp.starts_with("bc") || hrp.starts_with("tb") {
+        hrp[2..hrp.len()].clone()
+    } else {
+        return .None
+    }
+    if body.len() == 0 { return .None }
+    let digits = ""
+    let unit = ""
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            digits.push(body[i..(i + 1)].clone())
+        } else {
+            unit = body[i..body.len()].clone()
+            break
+        }
+    }
+    if digits.len() == 0 { return .None }
+    let amount = std.num.parse_u64(digits) ?? 0u64
+    if amount == 0 { return .None }
+    // 1 BTC is 100_000_000_000 millisatoshis.
+    if unit == "m" { return .Some(amount * 100_000_000u64) }
+    if unit == "u" { return .Some(amount * 100_000u64) }
+    if unit == "n" { return .Some(amount * 100u64) }
+    if unit == "p" { return .Some(amount / 10u64) }
+    .Some(amount * 100_000_000_000u64)
+}
+
+/// The unsigned NIP-57 zap request for `amount_msats`.
+pub fn zap_request_event(recipient_pubkey: str, event_id: str, amount_msats: u64, comment: str, relays: Vec<str>, created_at: u64)
+    -> hoot.event.Event {
+    let amount = ""
+    std.text.push_u64(mut amount, amount_msats)
+    let tags: Vec<Vec<str>> = [["p", recipient_pubkey.clone()]]
+    if event_id.len() == 64 { tags.push(["e", event_id.clone()]) }
+    let relay_tag: Vec<str> = ["relays"]
+    for r in relays { relay_tag.push(r.clone()) }
+    tags.push(relay_tag)
+    tags.push(["amount", amount])
+    hoot.event.Event {
+        created_at: created_at
+        kind: ZAP_REQUEST_KIND
+        tags: tags
+        content: comment.clone()
+    }
+}
+
+/// What a tip or zap achieved.
+pub struct Payment {
+    pub invoice: str
+    pub preimage: str
+    /// True when the payment went through a NIP-57 zap request.
+    pub zapped: bool
+}
+
+/// The Lightning address (`lud16`) of `pubkey`, read from its kind 0 profile, or "" when it has
+/// none.
+pub fn lightning_address(pubkey: str, relays: Vec<str>) -> str
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let filter = hoot.relay.Filter { authors: [pubkey.clone()], kinds: [0], limit: Option.Some(1u64) }
+    let events = hoot.relay.query(relays, [filter], 8_000u64)
+    if events.len() == 0 { return "" }
+    let .Some(profile) = json_value(events[0].content) else { return "" }
+    json_str(profile, "lud16")
+}
+
+/// Sends `amount_sats` to the Lightning address `lud16` and returns the payment.
+pub fn tip(conn: Connection, lud16: str, amount_sats: u64, created_at: u64, timeout_ms: u64) -> Payment
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
+    fails { WalletError } {
+    let endpoint = fetch_pay_endpoint(lnurl_pay_url(lud16))?
+    let msats = amount_sats * 1000u64
+    let invoice = fetch_invoice(endpoint, msats, "")?
+    match invoice_amount_msats(invoice) {
+        .Some(billed) => if billed != msats { fail WalletError.WrongAmount },
+        .None => (),
+    }
+    let preimage = pay_invoice(conn, invoice, timeout_ms, created_at)?
+    Payment { invoice: invoice, preimage: preimage, zapped: false }
+}
+
+/// Sends a NIP-57 zap of `amount_sats` to `recipient_pubkey`, optionally on `event_id`, and returns
+/// the payment. Falls back to a plain tip when the recipient's service does not accept zaps.
+pub fn zap(conn: Connection, sk: [u8], recipient_pubkey: str, event_id: str, amount_sats: u64, comment: str, relays: Vec<str>, created_at: u64, timeout_ms: u64) -> Payment
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks }
+    fails { WalletError } {
+    let lud16 = lightning_address(recipient_pubkey, relays)
+    if lud16.len() == 0 { fail WalletError.NoLightningAddress }
+    let endpoint = fetch_pay_endpoint(lnurl_pay_url(lud16))?
+    let msats = amount_sats * 1000u64
+    let zapped = endpoint.allows_nostr
+    let zap_json = ""
+    if zapped {
+        let unsigned = zap_request_event(recipient_pubkey, event_id, msats, comment, relays, created_at)
+        let signed = try {
+            hoot.sign.sign(unsigned, sk)?
+        } catch {
+            _ => fail WalletError.Crypto,
+        }
+        zap_json = std.json.encode(signed)
+    }
+    let invoice = fetch_invoice(endpoint, msats, zap_json)?
+    match invoice_amount_msats(invoice) {
+        .Some(billed) => if billed != msats { fail WalletError.WrongAmount },
+        .None => (),
+    }
+    let preimage = pay_invoice(conn, invoice, timeout_ms, created_at)?
+    if zapped {
+        let unsigned = zap_request_event(recipient_pubkey, event_id, msats, comment, relays, created_at)
+        let signed = try {
+            hoot.sign.sign(unsigned, sk)?
+        } catch {
+            _ => fail WalletError.Crypto,
+        }
+        let _ = hoot.relay.publish(relays, signed, timeout_ms)
+    }
+    Payment { invoice: invoice, preimage: preimage, zapped: zapped }
+}

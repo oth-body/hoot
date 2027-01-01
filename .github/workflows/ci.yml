@@ -2,94 +2,37 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, rewrite/blood]
   pull_request:
-    branches: [main, master]
 
 jobs:
-  test:
+  blood:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Download dependencies
-        run: go mod download
+      - name: Toolchain
+        run: |
+          blood --version
+          clang --version
 
-      - name: Run tests
-        run: go test -v -race -coverprofile=coverage.txt ./...
+      - name: Fetch packages
+        run: blood pkg fetch
 
-      - name: Upload coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage
-          path: coverage.txt
+      - name: Check
+        run: blood check
 
-  build:
-    runs-on: ubuntu-latest
-    needs: test
-    strategy:
-      matrix:
-        goos: [linux, darwin, windows]
-        goarch: [amd64, arm64]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      - name: Test
+        run: blood test
 
       - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: 0
-        run: |
-          ext=""
-          if [ "$GOOS" = "windows" ]; then
-            ext=".exe"
-          fi
-          go build -ldflags="-s -w" -o hoot${ext} .
+        run: blood build -o hoot
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: hoot-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: hoot*
-
-  vulncheck:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      # Informational: every known vuln in any required module, reachable or not
-      # (roughly what Dependabot reports).
-      # Also posts a one-line-per-vuln summary as a check annotation so it is
-      # visible on the PR without opening the logs.
-      - name: govulncheck (all modules)
-        continue-on-error: true
-        run: |
-          go run golang.org/x/vuln/cmd/govulncheck@latest -scan module -format json > vulns.json || true
-          summary=$(jq -r 'select(.finding) | .finding as $f | "\($f.osv) \($f.trace[0].module)@\($f.trace[0].version // "") fixed=\($f.fixed_version // "none")"' vulns.json | sort -u)
-          go run golang.org/x/vuln/cmd/govulncheck@latest -scan module || true
-          if [ -n "$summary" ]; then
-            echo "::warning title=govulncheck (module scan)::$(echo "$summary" | sed ':a;N;$!ba;s/\n/%0A/g')"
-            exit 1
-          fi
-
-      # Gating: vulnerabilities in code hoot actually calls.
-      - name: govulncheck (reachable code)
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: Smoke
+        run: ./hoot -version

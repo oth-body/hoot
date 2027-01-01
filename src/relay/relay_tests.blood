@@ -1,0 +1,238 @@
+namespace hoot.relay
+
+/// An `["EVENT",sub,event]` frame for a made-up event.
+priv fn event_frame(sub: str, id: str, content: str) -> str {
+    let ev = hoot.event.Event {
+        id: id.clone()
+        pubkey: "aa"
+        created_at: 1
+        kind: 1
+        tags: []
+        content: content.clone()
+        sig: "bb"
+    }
+    let out = "[\"EVENT\",\""
+    out.push(sub)
+    out.push("\",")
+    out.push(std.json.encode(ev))
+    out.push("]")
+    out
+}
+
+/// Accepts one WebSocket connection on `listener`, completes the HTTP 101 upgrade, waits for the
+/// client's first text frame and then answers with `reply` as unmasked text frames. Returns "" on
+/// success, or a description of what went wrong.
+priv fn serve_one(listener: std.os.Fd, reply: Vec<str>, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        let sock = http.Socket.from_fd(move fd)?
+        defer sock.close_before(dl)
+        let client_key = ""
+        loop {
+            let line = sock.read_line_str(4096u64, dl)?
+            if line is .None { return "eof before upgrade head" }
+            let .Some(text) = line else { return "eof before upgrade head" }
+            if text.len() == 0 { break }
+            if text.starts_with("Sec-WebSocket-Key: ") { client_key = text[19..text.len()].clone() }
+        }
+        if client_key.len() == 0 { return "missing Sec-WebSocket-Key" }
+        let head = std.bytes.Bytes.new()
+        head.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+        head.push_str(http.websocket_accept_key(client_key))
+        head.push_str("\r\n\r\n")
+        sock.write_all(head.view_of(), dl)?
+
+        let rx = std.bytes.Bytes.new()
+        let answered = false
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            let n = sock.read(mut chunk, 4096u64, dl)?
+            if n == 0 { break }
+            rx.push_bytes(chunk.view_of())
+            loop {
+                match http.ws_decode_frame(rx.view_of(), 1_048_576u64) {
+                    .Incomplete => break,
+                    .Malformed => return "malformed client frame",
+                    .TooLarge { .. } => return "oversized client frame",
+                    .Frame { frame, consumed } => {
+                        rx.consume(consumed)
+                        if frame.opcode == http.WS_OPCODE_TEXT && !answered {
+                            answered = true
+                            let out = std.bytes.Bytes.new()
+                            for m in reply {
+                                http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(m), Option.None)
+                            }
+                            sock.write_all(out.view_of(), dl)?
+                        } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                            return ""
+                        }
+                    },
+                }
+            }
+        }
+        ""
+    } catch {
+        _ => "server error",
+    }
+}
+
+/// A listening socket on an ephemeral loopback port, and its port.
+priv fn loopback_listener() -> (std.os.Fd, u16)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+    (listener, port)
+}
+
+test "parse_message reads every NIP-01 frame" {
+    let ev = hoot.event.Event { id: "aa", pubkey: "bb", created_at: 7, kind: 1, content: "hi", sig: "cc" }
+    let frame = "[\"EVENT\",\"sub1\",${std.json.encode(ev)}]"
+    match parse_message(frame)? {
+        .Event { sub_id, event } => {
+            assert sub_id == "sub1"
+            assert event.id == "aa"
+            assert event.content == "hi"
+        },
+        _ => assert false,
+    }
+    assert parse_message("[\"EOSE\",\"sub1\"]")? == Message.Eose { sub_id: "sub1" }
+    assert parse_message("[\"OK\",\"aa\",true,\"\"]")? == Message.Ok { event_id: "aa", accepted: true, message: "" }
+    assert parse_message("[\"OK\",\"aa\",false,\"blocked: spam\"]")? == Message.Ok { event_id: "aa", accepted: false, message: "blocked: spam" }
+    assert parse_message("[\"NOTICE\",\"hello\"]")? == Message.Notice { message: "hello" }
+    assert parse_message("[\"CLOSED\",\"sub1\",\"auth-required\"]")? == Message.Closed { sub_id: "sub1", message: "auth-required" }
+    assert parse_message("[\"AUTH\",\"challenge-1\"]")? == Message.Auth { challenge: "challenge-1" }
+}
+
+/// True when `text` fails to parse as a relay frame.
+priv fn rejects(text: str) -> bool {
+    try {
+        parse_message(text)?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+test "parse_message rejects malformed frames" {
+    assert rejects("not json")
+    assert rejects("{\"a\":1}")
+    assert rejects("[1,2]")
+    assert rejects("[\"NOPE\",\"x\"]")
+    assert rejects("[\"EVENT\",\"sub\"]")
+    assert rejects("[\"EVENT\",\"sub\",{\"id\":1}]")
+    assert !rejects("[\"EOSE\",\"sub\"]")
+}
+
+test "filter and message JSON" {
+    let f = Filter { kinds: [1], limit: Option.Some(20u64) }
+    assert filter_json(f) == "{\"kinds\":[1],\"limit\":20}"
+    let empty = Filter {}
+    assert filter_json(empty) == "{}"
+    let tagged = Filter { authors: ["aa"], t: ["nostr"], since: Option.Some(5u64), until: Option.Some(9u64) }
+    assert filter_json(tagged) == "{\"authors\":[\"aa\"],\"#t\":[\"nostr\"],\"since\":5,\"until\":9}"
+    assert req_json("s1", [f]) == "[\"REQ\",\"s1\",{\"kinds\":[1],\"limit\":20}]"
+    assert close_json("s1") == "[\"CLOSE\",\"s1\"]"
+    let ev = hoot.event.Event { id: "aa", pubkey: "bb", created_at: 7, kind: 1, content: "hi", sig: "cc" }
+    assert event_json(ev) == "[\"EVENT\",${std.json.encode(ev)}]"
+}
+
+test "random_sub_id is 16 lowercase hex characters" {
+    provide { std.sys.Host } {
+        let id = random_sub_id()
+        assert id.len() == 16
+        assert id == std.text.ascii_lower_str(id)
+        assert id != random_sub_id()
+    }
+}
+
+test "connect rejects a non-websocket url" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Unaudited } {
+        let err = try {
+            let r = connect("https://example.com")?
+            close(move r)
+            ""
+        } catch {
+            RelayError.BadUrl { .. } => "bad url",
+            _ => "other",
+        }
+        assert err == "bad url"
+    }
+}
+
+test "query collects events from a loopback relay and de-duplicates by id" {
+    provide { tls.Unaudited } {
+        provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
+            let (listener, port) = loopback_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+            let reply: Vec<str> = [
+                event_frame("s", "aa", "one"),
+                event_frame("s", "bb", "two"),
+                event_frame("s", "aa", "one"),
+                "[\"EOSE\",\"s\"]",
+            ]
+            let url = "ws://127.0.0.1:${port}"
+            let (events, served): (Vec<hoot.event.Event>, str) = scope {
+                let server: std.tasks.Task<str, std.tasks.NoError> = fork { serve_one(listener, reply, dl) }
+                let found = query([url.clone()], [Filter { kinds: [1] }], 8_000u64)
+                let report = match std.tasks.Task.join<str, std.tasks.NoError>(move server) {
+                    .Ok(msg) => msg,
+                    .Err { .. } => "server task failed",
+                }
+                (found, report)
+            }
+            assert served == ""
+            assert events.len() == 2
+            assert events[0].id == "aa"
+            assert events[0].content == "one"
+            assert events[1].id == "bb"
+        }
+    }
+}
+
+test "publish reports the relay's OK" {
+    provide { tls.Unaudited } {
+        provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
+            let (listener, port) = loopback_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+            let ev = hoot.event.Event { id: "aa", pubkey: "bb", created_at: 7, kind: 1, content: "hi", sig: "cc" }
+            let reply: Vec<str> = ["[\"OK\",\"aa\",true,\"\"]"]
+            let url = "ws://127.0.0.1:${port}"
+            let (results, served): (Vec<(str, bool, str)>, str) = scope {
+                let server: std.tasks.Task<str, std.tasks.NoError> = fork { serve_one(listener, reply, dl) }
+                let out = publish([url.clone()], ev, 8_000u64)
+                let report = match std.tasks.Task.join<str, std.tasks.NoError>(move server) {
+                    .Ok(msg) => msg,
+                    .Err { .. } => "server task failed",
+                }
+                (out, report)
+            }
+            assert served == ""
+            assert results.len() == 1
+            assert results[0].0 == url
+            assert results[0].1 == true
+        }
+    }
+}
+
+test "publish reports a relay that refuses the connection" {
+    provide { tls.Unaudited } {
+        provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks } {
+            let ev = hoot.event.Event { id: "aa", pubkey: "bb", created_at: 7, kind: 1, content: "hi", sig: "cc" }
+            // Nothing listens on port 1, so the dial fails and the relay is reported as rejected.
+            let results = publish(["ws://127.0.0.1:1"], ev, 2_000u64)
+            assert results.len() == 1
+            assert results[0].0 == "ws://127.0.0.1:1"
+            assert results[0].1 == false
+        }
+    }
+}

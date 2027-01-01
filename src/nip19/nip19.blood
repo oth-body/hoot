@@ -1,0 +1,355 @@
+namespace hoot.nip19
+
+/// The bech32 checksum alphabet (BIP-173): `qpzry9x8gf2tvdw0s3jn54khce6mua7l`.
+const CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+/// The bech32 polymod generator (BIP-173 constants).
+const GENERATOR: [u64; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+
+/// The bech32 checksum constant is `1`; bech32m (BIP-350) uses this larger constant.
+const BECH32M_CONST: u64 = 0x2bc830a3
+
+/// Errors a NIP-19 codec can raise.
+pub enum Nip19Error {
+    BadChecksum,
+    BadPrefix,
+    BadLength,
+    BadTlv,
+}
+
+impl std.Show for Nip19Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadChecksum => s.push("bech32 checksum does not verify"),
+            .BadPrefix => s.push("unexpected bech32 human-readable part"),
+            .BadLength => s.push("malformed bech32 or wrong payload length"),
+            .BadTlv => s.push("malformed or incomplete TLV record"),
+        }
+    }
+}
+
+/// The 5-bit value each charset byte maps to, or `.None` for a non-charset byte.
+fn charset_index(b: u8) -> Option<u64> {
+    for i in 0..32 {
+        if CHARSET.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+/// The BIP-173 checksum polynomial over 5-bit values.
+fn polymod(values: [u64]) -> u64 {
+    let chk: u64 = 1
+    for v in values {
+        let top = chk >> 25
+        chk = ((chk & 0x1ffffff) << 5) ^ v
+        for i in 0..5 {
+            if ((top >> i) & 1) == 1 { chk ^= GENERATOR[i] }
+        }
+    }
+    chk
+}
+
+/// BIP-173 hrp expansion: high bits of each character, a zero, then low bits.
+fn hrp_expand(hrp: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..hrp.len() {
+        let b = hrp.byte(i).to_u64()
+        out.push(b >> 5)
+    }
+    out.push(0)
+    for i in 0..hrp.len() {
+        let b = hrp.byte(i).to_u64()
+        out.push(b & 31)
+    }
+    out
+}
+
+/// Six checksum symbols for `hrp` and 5-bit data (BIP-173/350).
+fn create_checksum(hrp: str, data5: [u64], bech32m: bool) -> Vec<u64> {
+    let values = hrp_expand(hrp)
+    for v in data5 { values.push(v) }
+    for _ in 0..6 { values.push(0) }
+    let constant = if bech32m { BECH32M_CONST } else { 1 }
+    let pm = polymod(values) ^ constant
+    let checksum: Vec<u64> = []
+    for i in 0..6 {
+        checksum.push((pm >> (5 * (5 - i))) & 31)
+    }
+    checksum
+}
+
+/// Re-pack 8-bit `data` into 5-bit groups, zero-padded (BIP-173).
+fn convert_8to5(data: [u8]) -> Vec<u64> {
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let out: Vec<u64> = []
+    for value in data {
+        acc = ((acc << 8) | value.to_u64()) & 4095
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            out.push((acc >> bits) & 31)
+        }
+    }
+    if bits > 0 { out.push((acc << (5 - bits)) & 31) }
+    out
+}
+
+/// Re-pack 5-bit `data5` into 8-bit bytes, rejecting non-zero padding (BIP-173).
+fn convert_5to8(data5: [u64]) -> Vec<u8> fails { Nip19Error } {
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let out: Vec<u8> = []
+    for value in data5 {
+        if value > 31 { fail .BadLength }
+        acc = ((acc << 5) | value) & 4095
+        bits += 5
+        while bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 255).to_u8())
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 255) != 0 { fail .BadLength }
+    out
+}
+
+/// Index of the last `1` separator, or `.None` when the string has none.
+fn last_sep(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 49 { found = .Some(i) }
+    }
+    found
+}
+
+/// Encode `hrp1…` with `data` as the 8-bit payload and a bech32 (or bech32m) checksum.
+pub fn bech32_encode(hrp: str, data: [u8], bech32m: bool) -> str {
+    let data5 = convert_8to5(data)
+    let checksum = create_checksum(hrp, data5, bech32m)
+    let out: str = ""
+    out.push(hrp)
+    out.push("1")
+    for v in data5 {
+        out.push(CHARSET[v..(v + 1)])
+    }
+    for v in checksum {
+        out.push(CHARSET[v..(v + 1)])
+    }
+    out
+}
+
+/// Decode a bech32 (or bech32m) string into its hrp and 8-bit payload.
+pub fn bech32_decode(s: str, bech32m: bool) -> (str, Vec<u8>) fails { Nip19Error } {
+    let has_lower = false
+    let has_upper = false
+    for ch in s.chars() {
+        let u: u32 = ch
+        if u < 33 || u > 126 { fail .BadLength }
+        if u >= 97 && u <= 122 { has_lower = true }
+        if u >= 65 && u <= 90 { has_upper = true }
+    }
+    if has_lower && has_upper { fail .BadLength }
+    let lowered = std.text.ascii_lower_str(s)
+
+    let .Some(pos) = last_sep(lowered) else { fail .BadLength }
+    if pos < 1 { fail .BadLength }
+    if lowered.len() - pos - 1 < 6 { fail .BadLength }
+
+    let hrp = lowered[..pos].clone()
+    let data5: Vec<u64> = []
+    for i in (pos + 1)..lowered.len() {
+        let .Some(v) = charset_index(lowered.byte(i)) else { fail .BadLength }
+        data5.push(v)
+    }
+
+    let expected = if bech32m { BECH32M_CONST } else { 1 }
+    let values = hrp_expand(hrp)
+    for v in data5 { values.push(v) }
+    if polymod(values) != expected { fail .BadChecksum }
+
+    let payload = data5[..(data5.len() - 6)].to_vec()
+    let data = convert_5to8(payload)?
+    (hrp, data)
+}
+
+/// Decode 64 hex chars (either case) into 32 bytes, or `.None` for any other input.
+fn decode_hex32(s: str) -> Option<Vec<u8>> {
+    if s.len() != 64 { return .None }
+    (try std.enc.hex_decode_vec(s)).ok()
+}
+
+/// Decode arbitrary bytes into an owned UTF-8 string, or `.None` for non-UTF-8.
+fn bytes_to_utf8(b: [u8]) -> Option<str> {
+    (try std.text.from_utf8_slice(b)).ok()
+}
+
+/// Append one TLV record (`type`, 1-byte length, value) to `out`.
+fn tlv_push(mut out: Vec<u8>, t: u8, v: [u8]) {
+    out.push(t)
+    out.push(v.len().to_u8())
+    for b in v { out.push(b) }
+}
+
+struct Tlv {
+    t: u8
+    v: Vec<u8>
+}
+
+/// Split a TLV payload into records, failing on truncation. `T` and `L` are one byte each.
+fn parse_tlv(data: [u8]) -> Vec<Tlv> fails { Nip19Error } {
+    let out: Vec<Tlv> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if i + 1 >= data.len() { fail .BadTlv }
+        let t = data[i]
+        let l = data[i + 1].to_u64()
+        if i + 2 + l > data.len() { fail .BadTlv }
+        out.push(Tlv { t: t, v: data[(i + 2)..(i + 2 + l)].to_vec() })
+        i += 2 + l
+    }
+    out
+}
+
+/// Encode a public key as `npub1…`.
+pub fn npub_encode(pk_hex: str) -> str {
+    let .Some(bytes) = decode_hex32(pk_hex) else { return "" }
+    bech32_encode("npub", bytes, false)
+}
+
+/// Decode `npub1…` into the lowercase hex public key.
+pub fn npub_decode(s: str) -> str fails { Nip19Error } {
+    let (hrp, data) = bech32_decode(s, false)?
+    if hrp != "npub" { fail .BadPrefix }
+    if data.len() != 32 { fail .BadLength }
+    std.enc.hex_str(data)
+}
+
+/// Encode a secret key as `nsec1…`.
+pub fn nsec_encode(sk_hex: str) -> str {
+    let .Some(bytes) = decode_hex32(sk_hex) else { return "" }
+    bech32_encode("nsec", bytes, false)
+}
+
+/// Decode `nsec1…` into the lowercase hex secret key.
+pub fn nsec_decode(s: str) -> str fails { Nip19Error } {
+    let (hrp, data) = bech32_decode(s, false)?
+    if hrp != "nsec" { fail .BadPrefix }
+    if data.len() != 32 { fail .BadLength }
+    std.enc.hex_str(data)
+}
+
+/// Encode an event id as `note1…`.
+pub fn note_encode(id_hex: str) -> str {
+    let .Some(bytes) = decode_hex32(id_hex) else { return "" }
+    bech32_encode("note", bytes, false)
+}
+
+/// Decode `note1…` into the lowercase hex event id.
+pub fn note_decode(s: str) -> str fails { Nip19Error } {
+    let (hrp, data) = bech32_decode(s, false)?
+    if hrp != "note" { fail .BadPrefix }
+    if data.len() != 32 { fail .BadLength }
+    std.enc.hex_str(data)
+}
+
+/// Encode an event id, optional relays, and optional author as `nevent1…` (bech32m).
+pub fn nevent_encode(id_hex: str, relays: Vec<str>, author_hex: str) -> str {
+    let .Some(idbytes) = decode_hex32(id_hex) else { return "" }
+    let tlv: Vec<u8> = []
+    tlv_push(mut tlv, 0, idbytes)
+    for r in relays { tlv_push(mut tlv, 1, std.bytes.of_str(r)) }
+    if author_hex.len() > 0 {
+        let .Some(authorbytes) = decode_hex32(author_hex) else { return "" }
+        tlv_push(mut tlv, 2, authorbytes)
+    }
+    bech32_encode("nevent", tlv, true)
+}
+
+/// Decode `nevent1…` into `(id hex, relays, author hex)`. Unknown TLV types are ignored.
+pub fn nevent_decode(s: str) -> (str, Vec<str>, str) fails { Nip19Error } {
+    let (hrp, data) = bech32_decode(s, true)?
+    if hrp != "nevent" { fail .BadPrefix }
+    let id = ""
+    let author = ""
+    let relays: Vec<str> = []
+    for tlv in parse_tlv(data)? {
+        match tlv.t {
+            0 => { if tlv.v.len() != 32 { fail .BadTlv }; id = std.enc.hex_str(tlv.v) }
+            1 => { let .Some(r) = bytes_to_utf8(tlv.v) else { fail .BadTlv }; relays.push(r) }
+            2 => { if tlv.v.len() != 32 { fail .BadTlv }; author = std.enc.hex_str(tlv.v) }
+            _ => {}
+        }
+    }
+    if id == "" { fail .BadTlv }
+    (id, relays, author)
+}
+
+/// Encode a public key and optional relays as `nprofile1…` (bech32m).
+pub fn nprofile_encode(pk_hex: str, relays: Vec<str>) -> str {
+    let .Some(pkbytes) = decode_hex32(pk_hex) else { return "" }
+    let tlv: Vec<u8> = []
+    tlv_push(mut tlv, 0, pkbytes)
+    for r in relays { tlv_push(mut tlv, 1, std.bytes.of_str(r)) }
+    bech32_encode("nprofile", tlv, true)
+}
+
+/// Decode `nprofile1…` into `(pubkey hex, relays)`. Unknown TLV types are ignored.
+pub fn nprofile_decode(s: str) -> (str, Vec<str>) fails { Nip19Error } {
+    let (hrp, data) = bech32_decode(s, true)?
+    if hrp != "nprofile" { fail .BadPrefix }
+    let pubkey = ""
+    let relays: Vec<str> = []
+    for tlv in parse_tlv(data)? {
+        match tlv.t {
+            0 => { if tlv.v.len() != 32 { fail .BadTlv }; pubkey = std.enc.hex_str(tlv.v) }
+            1 => { let .Some(r) = bytes_to_utf8(tlv.v) else { fail .BadTlv }; relays.push(r) }
+            _ => {}
+        }
+    }
+    if pubkey == "" { fail .BadTlv }
+    (pubkey, relays)
+}
+
+/// Encode an addressable-event coordinate as `naddr1…` (bech32m).
+pub fn naddr_encode(identifier: str, pubkey_hex: str, kind: u64, relays: Vec<str>) -> str {
+    let .Some(pkbytes) = decode_hex32(pubkey_hex) else { return "" }
+    let tlv: Vec<u8> = []
+    tlv_push(mut tlv, 0, std.bytes.of_str(identifier))
+    for r in relays { tlv_push(mut tlv, 1, std.bytes.of_str(r)) }
+    tlv_push(mut tlv, 2, pkbytes)
+    let kind_bytes: Vec<u8> = []
+    kind_bytes.push(((kind >> 24) & 255).to_u8())
+    kind_bytes.push(((kind >> 16) & 255).to_u8())
+    kind_bytes.push(((kind >> 8) & 255).to_u8())
+    kind_bytes.push((kind & 255).to_u8())
+    tlv_push(mut tlv, 3, kind_bytes)
+    bech32_encode("naddr", tlv, true)
+}
+
+/// Decode `naddr1…` into `(identifier, pubkey hex, kind, relays)`. Unknown TLV types are ignored.
+pub fn naddr_decode(s: str) -> (str, str, u64, Vec<str>) fails { Nip19Error } {
+    let (hrp, data) = bech32_decode(s, true)?
+    if hrp != "naddr" { fail .BadPrefix }
+    let identifier = ""
+    let id_seen = false
+    let pubkey = ""
+    let pubkey_seen = false
+    let kind: u64 = 0
+    let kind_seen = false
+    let relays: Vec<str> = []
+    for tlv in parse_tlv(data)? {
+        match tlv.t {
+            0 => { let .Some(id) = bytes_to_utf8(tlv.v) else { fail .BadTlv }; identifier = id; id_seen = true }
+            1 => { let .Some(r) = bytes_to_utf8(tlv.v) else { fail .BadTlv }; relays.push(r) }
+            2 => { if tlv.v.len() != 32 { fail .BadTlv }; pubkey = std.enc.hex_str(tlv.v); pubkey_seen = true }
+            3 => {
+                if tlv.v.len() != 4 { fail .BadTlv }
+                kind = (tlv.v[0].to_u64() << 24) | (tlv.v[1].to_u64() << 16) | (tlv.v[2].to_u64() << 8) | tlv.v[3].to_u64()
+                kind_seen = true
+            }
+            _ => {}
+        }
+    }
+    if !id_seen || !pubkey_seen || !kind_seen { fail .BadTlv }
+    (identifier, pubkey, kind, relays)
+}

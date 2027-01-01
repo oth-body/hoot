@@ -1,0 +1,86 @@
+namespace hoot.nwc
+
+priv fn secret_of(n: u64) -> [u8; 32] {
+    let sk: [u8; 32] = [0u8; 32]
+    sk[31] = n.to_u8()
+    sk
+}
+
+test "parse_uri reads wallet pubkey, relay and secret" {
+    let wallet = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d"
+    let secret = "0000000000000000000000000000000000000000000000000000000000000001"
+    let conn = parse_uri("nostr+walletconnect://${wallet}?relay=wss%3A%2F%2Frelay.example&secret=${secret}")?
+    assert conn.wallet_pubkey == wallet
+    assert conn.relay == "wss://relay.example"
+    assert conn.secret == secret_of(1u64)
+}
+
+/// True when `uri` is rejected as a malformed connection string.
+priv fn rejects(uri: str) -> bool {
+    try {
+        parse_uri(uri)?
+        false
+    } catch {
+        WalletError.BadUri => true,
+        _ => false,
+    }
+}
+
+test "parse_uri rejects malformed connection strings" {
+    assert rejects("https://example.com")
+    assert rejects("nostr+walletconnect://short?relay=wss://r&secret=00")
+    assert rejects("nostr+walletconnect://3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d")
+    assert rejects("nostr+walletconnect://3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d?relay=wss://r")
+    // An all-zero secret is not a usable key.
+    assert rejects("nostr+walletconnect://3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d?relay=wss://r&secret=0000000000000000000000000000000000000000000000000000000000000000")
+}
+
+test "the wallet request is a signed kind 23194 addressed to the wallet" {
+    provide { std.sys.Host } {
+        let wallet = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d"
+        let conn = Connection { wallet_pubkey: wallet.clone(), relay: "wss://relay.example", secret: secret_of(7u64) }
+        let ev = request_event(conn, "pay_invoice", "{\"invoice\":\"lnbc1\"}", 1_700_000_000u64)?
+        assert ev.kind == REQUEST_KIND
+        assert hoot.event.tag_value(ev, "p") == Option.Some(wallet.clone())
+        assert ev.pubkey == hoot.sign.pubkey_hex(secret_of(7u64))?
+        assert hoot.sign.verify(ev)
+
+        // The wallet can read it with the shared conversation key.
+        let wallet_sk = secret_of(9u64)
+        let _ = wallet_sk
+        let key = hoot.nip44.conversation_key(conn.secret, std.enc.hex_decode_vec(wallet.clone()) ?? [])?
+        let body = hoot.nip44.decrypt(key, ev.content)?
+        assert body == "{\"method\":\"pay_invoice\",\"params\":{\"invoice\":\"lnbc1\"}}"
+    }
+}
+
+test "the invoice amount is read from the human-readable prefix" {
+    assert invoice_amount_msats("lnbc10u1p5") == Option.Some(1_000_000u64)
+    assert invoice_amount_msats("lnbc1m1p5") == Option.Some(100_000_000u64)
+    assert invoice_amount_msats("lnbc1n1p5") == Option.Some(100u64)
+    assert invoice_amount_msats("lnbc2500u1p5") == Option.Some(250_000_000u64)
+    assert invoice_amount_msats("lnbc21p5") == Option.Some(200_000_000_000u64)
+    assert invoice_amount_msats("lnbcrt10u1p5") == Option.Some(1_000_000u64)
+    assert invoice_amount_msats("not-an-invoice") is Option.None
+    assert invoice_amount_msats("lnbc1p5") is Option.None
+}
+
+test "the LNURL-pay URL is built from a Lightning address" {
+    assert lnurl_pay_url("alice@getalby.com") == "https://getalby.com/.well-known/lnurlp/alice"
+    assert lnurl_pay_url("bob@relay.example") == "https://relay.example/.well-known/lnurlp/bob"
+    assert lnurl_pay_url("nonsense") == ""
+}
+
+test "the zap request carries p, e, relays and amount tags" {
+    let ev = zap_request_event("aa", "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d", 21_000u64, "gm", ["wss://one.example", "wss://two.example"], 7u64)
+    assert ev.kind == ZAP_REQUEST_KIND
+    assert ev.content == "gm"
+    assert ev.tags == [
+        ["p", "aa"],
+        ["e", "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4a09aaa878961d"],
+        ["relays", "wss://one.example", "wss://two.example"],
+        ["amount", "21000"],
+    ]
+    let no_event = zap_request_event("aa", "", 1000u64, "", [], 7u64)
+    assert no_event.tags == [["p", "aa"], ["relays"], ["amount", "1000"]]
+}

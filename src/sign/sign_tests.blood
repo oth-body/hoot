@@ -1,0 +1,37 @@
+namespace hoot.sign
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn one_key() -> [u8; 32] {
+    let sk: [u8; 32] = [0u8; 32]
+    sk[31] = 1u8
+    sk
+}
+
+test "pubkey_hex of secret key 1 is the generator x coordinate" {
+    assert pubkey_hex(one_key())? == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+}
+
+test "signing fills in the pubkey, id and signature and verifies" {
+    let ev = hoot.event.Event { created_at: 1_700_000_000u64, kind: 1, content: "gm" }
+    let signed = sign(ev, one_key())?
+    assert signed.pubkey == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    assert signed.id.len() == 64
+    assert signed.sig.len() == 128
+    assert hoot.event.id_matches(signed)
+    assert verify(signed)
+}
+
+test "a tampered event does not verify" {
+    let signed = sign(hoot.event.Event { created_at: 1u64, kind: 1, content: "gm" }, one_key())?
+    let edited = hoot.event.Event { content: "gm, edited", ..signed }
+    assert !verify(edited)
+}
+
+test "a bad secret key is rejected" {
+    let zero: [u8; 32] = [0u8; 32]
+    let res = try sign(hoot.event.Event { kind: 1 }, zero)
+    assert res is .Err(.BadKey)
+}

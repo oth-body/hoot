@@ -1,0 +1,21 @@
+namespace hoot
+
+/// hoot's entry point: wires the host services and hands the parsed flags to the dispatcher.
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, std.tasks.PoolTasks, http.Client.Live, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+        // `hoot.cli.parse` expects the program name at index 0; `std.os.args` omits it.
+        let argv: Vec<str> = ["hoot"]
+        for a in std.os.args() { argv.push(a.clone()) }
+        let parsed = try {
+            hoot.cli.parse(argv)?
+        } catch {
+            err => {
+                let message = ""
+                err.show(mut message)
+                hoot.prompt.note("${message}\n\n${hoot.cli.usage()}")
+                return 2
+            },
+        }
+        hoot.commands.run(parsed)
+    }
+}

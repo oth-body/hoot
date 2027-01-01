@@ -1,0 +1,99 @@
+namespace hoot.nip89
+
+// NIP-89 application handler announcements: kind 31990 handler information and kind 31989
+// recommendations.
+
+/// The kind of a handler information event.
+pub const HANDLER_INFO_KIND: u64 = 31990
+/// The kind of a handler recommendation event.
+pub const RECOMMENDATION_KIND: u64 = 31989
+
+/// The `d` identifier hoot announces itself under.
+pub const HANDLER_D: str = "hoot"
+
+/// One handler read from a kind 31990 event.
+pub struct Handler {
+    pub pubkey: str
+    pub supported_kinds: Vec<u64>
+    /// `(platform, url)` pairs, in tag order.
+    pub platforms: Vec<(str, str)>
+}
+
+/// The unsigned kind 31990 event announcing hoot as a handler for `kinds`, with one
+/// `[platform, url]` tag per entry of `platforms`.
+pub fn handler_event(kinds: Vec<u64>, platforms: Vec<(str, str)>, created_at: u64) -> hoot.event.Event {
+    let tags: Vec<Vec<str>> = [["d", HANDLER_D]]
+    for kind in kinds {
+        let k = ""
+        std.text.push_u64(mut k, kind)
+        tags.push(["k", k])
+    }
+    for entry in platforms {
+        tags.push([entry.0.clone(), entry.1.clone()])
+    }
+    hoot.event.Event { created_at: created_at, kind: HANDLER_INFO_KIND, tags: tags, content: "" }
+}
+
+/// The unsigned kind 31989 event recommending the handler `handler_pubkey:d_identifier` for `kind`.
+/// The `a` tag carries the relay hint and platform when they are given, padding the relay slot
+/// with an empty string when only a platform is present.
+pub fn recommendation_event(handler_pubkey: str, d_identifier: str, kind: u64, relay_hint: str, platform: str, created_at: u64)
+    -> hoot.event.Event {
+    let d = ""
+    std.text.push_u64(mut d, kind)
+    let a = "31990:${handler_pubkey}:${d_identifier}"
+    if relay_hint.len() > 0 {
+        a.push(":")
+        a.push(relay_hint.clone())
+    } else if platform.len() > 0 {
+        a.push(":")
+    }
+    if platform.len() > 0 {
+        a.push(":")
+        a.push(platform.clone())
+    }
+    hoot.event.Event {
+        created_at: created_at
+        kind: RECOMMENDATION_KIND
+        tags: [["d", d], ["a", a]]
+        content: ""
+    }
+}
+
+/// The filter that finds handler information events for `kind`.
+pub fn handler_filter(kind: u64) -> hoot.relay.Filter {
+    let k = ""
+    std.text.push_u64(mut k, kind)
+    hoot.relay.Filter { kinds: [HANDLER_INFO_KIND], tag_filters: [("k", [k])] }
+}
+
+/// True when a tag value looks like a handler URL.
+priv fn looks_like_url(value: str) -> bool {
+    value.starts_with("http://") || value.starts_with("https://") || value.starts_with("ws://")
+        || value.starts_with("wss://") || value.starts_with("/") || value.contains("://")
+}
+
+/// The handlers described by `events`; events of other kinds are ignored.
+pub fn parse_handlers(events: Vec<hoot.event.Event>) -> Vec<Handler> {
+    let out: Vec<Handler> = []
+    for ev in events {
+        if ev.kind != HANDLER_INFO_KIND { continue }
+        let kinds: Vec<u64> = []
+        let platforms: Vec<(str, str)> = []
+        for tag in ev.tags {
+            if tag.len() < 2 { continue }
+            let name = tag[0]
+            if name == "k" {
+                let parsed = std.num.parse_u64(tag[1]) ?? 0u64
+                if parsed > 0 { kinds.push(parsed) }
+            } else if name == "d" || name == "latest" || name == "next" || name == "alt"
+                || name == "client" || name == "p" || name == "e" || name == "a" || name == "t" {
+                // Metadata and addressing tags, not platform handlers.
+            } else if looks_like_url(tag[1]) {
+                platforms.push((name.clone(), tag[1].clone()))
+            }
+        }
+        out.push(Handler { pubkey: ev.pubkey.clone(), supported_kinds: kinds, platforms: platforms })
+    }
+    out
+}

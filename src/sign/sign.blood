@@ -1,0 +1,53 @@
+namespace hoot.sign
+
+/// Signing and verifying Nostr events with a local secret key.
+pub enum SignError {
+    /// The secret key is not a valid secp256k1 key.
+    BadKey,
+    /// The event could not be signed.
+    Failed,
+}
+
+impl std.Show for SignError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadKey => s.push("secret key is not a valid secp256k1 key"),
+            .Failed => s.push("event could not be signed"),
+        }
+    }
+}
+
+/// The lowercase hex public key of the 32-byte secret key `sk`.
+pub fn pubkey_hex(sk: [u8]) -> str fails { SignError } {
+    let pk = try {
+        hoot.secp256k1.pubkey_from_seckey(sk)?
+    } catch {
+        _ => fail SignError.BadKey,
+    }
+    std.enc.hex_str(pk)
+}
+
+/// `ev` with `id` and `sig` filled in from its own fields and `sk`.
+pub fn sign(move ev: hoot.event.Event, sk: [u8]) -> hoot.event.Event fails { SignError } {
+    let pubkey = pubkey_hex(sk)?
+    let unsigned = hoot.event.Event { pubkey, sig: "", ..ev }
+    let signed = hoot.event.with_id(unsigned)
+    let id = std.enc.hex_decode_vec(signed.id) ?? []
+    let aux: [u8; 32] = [0u8; 32]
+    let sig = try {
+        hoot.secp256k1.schnorr_sign(sk, id, aux)?
+    } catch {
+        _ => fail SignError.Failed,
+    }
+    hoot.event.Event { sig: std.enc.hex_str(sig), ..signed }
+}
+
+/// True when `ev` carries the id its fields hash to and a signature that verifies under its
+/// public key.
+pub fn verify(ev: hoot.event.Event) -> bool {
+    if !hoot.event.id_matches(ev) { return false }
+    let pk = std.enc.hex_decode_vec(ev.pubkey) ?? []
+    let id = std.enc.hex_decode_vec(ev.id) ?? []
+    let sig = std.enc.hex_decode_vec(ev.sig) ?? []
+    hoot.secp256k1.schnorr_verify(pk, id, sig)
+}

@@ -1,0 +1,161 @@
+namespace hoot.nip19
+
+/// Decode then re-encode `s` and check the result equals the lowercased input.
+fn roundtrip(s: str, m: bool) fails { Nip19Error } {
+    let (hrp, data) = bech32_decode(s, m)?
+    assert bech32_encode(hrp, data, m) == std.text.ascii_lower_str(s)
+}
+
+/// Assert `bech32_decode` rejects `s` as the given scheme.
+fn rejects(s: str, m: bool) {
+    assert (try bech32_decode(s, m)).is_err()
+}
+
+/// Assert `bech32_decode` fails with exactly `BadChecksum`.
+fn bad_checksum(s: str, m: bool) {
+    match try bech32_decode(s, m) {
+        .Err(.BadChecksum) => {}
+        _ => assert false
+    }
+}
+
+test "bip173 valid bech32 strings round-trip" {
+    roundtrip("A12UEL5L", false)?
+    roundtrip("a12uel5l", false)?
+    roundtrip("an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs", false)?
+    roundtrip("abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw", false)?
+    roundtrip("11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j", false)?
+    roundtrip("split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w", false)?
+    roundtrip("?1ezyfcl", false)?
+}
+
+test "bip350 valid bech32m strings round-trip" {
+    roundtrip("A1LQFN3A", true)?
+    roundtrip("a1lqfn3a", true)?
+    roundtrip("an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6", true)?
+    roundtrip("abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx", true)?
+    // The BIP-350 valid list also contains `11llll…udsr8`, whose 5-bit payload is
+    // all `0b11111` (value 31), leaving non-zero padding once grouped into bytes; it has
+    // no clean 8-bit form, so it is not a valid input to the byte-returning `bech32_decode`.
+    roundtrip("split1checkupstagehandshakeupstreamerranterredcaperredlc445v", true)?
+    roundtrip("?1v759aa", true)?
+}
+
+test "bech32 rejects structurally invalid strings" {
+    rejects("pzry9x0s0muk", false)   // no separator
+    rejects("1pzry9x0s0muk", false)  // empty human-readable part
+    rejects("x1b4n0q5v", false)      // invalid data character
+    rejects("li1dgmt3", false)       // data too short for checksum
+    rejects("A12uel5l", false)       // mixed case
+    bad_checksum("A1G7SGD8", false)  // checksum computed over an uppercase hrp
+}
+
+test "bech32m rejects structurally invalid strings" {
+    rejects("qyrz8wqd2c9m", true)
+    rejects("1qyrz8wqd2c9m", true)
+    rejects("y1b0jsk6g", true)
+    rejects("lt1igcx5c0", true)
+    rejects("in1muywd", true)
+    bad_checksum("M1VUXWEZ", true)
+}
+
+test "bech32 and bech32m checksums do not cross-validate" {
+    bad_checksum("A12UEL5L", true)
+    bad_checksum("A1LQFN3A", false)
+}
+
+test "npub nsec note match the nips examples" {
+    let pk1 = npub_decode("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6")?
+    assert pk1 == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let pk2 = npub_decode("npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg")?
+    assert pk2 == "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e"
+    assert npub_encode("7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e") == "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+    // input hex may be uppercase; the encoded output is identical
+    assert npub_encode("7E7E9C42A91BFEF19FA929E5FDA1B72E0EBC1A4C1141673E2794234D86ADDF4E") == "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+    let sk = nsec_decode("nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5")?
+    assert sk == "67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92ffa"
+    assert nsec_encode("67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92ffa") == "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5"
+    let id = note_decode("note16j3hy4lg5ecxugeltun07zp40aw6dym040fr50r4hwlhzffyef5qwmtep5")?
+    assert id == "d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68"
+    assert note_encode("d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68") == "note16j3hy4lg5ecxugeltun07zp40aw6dym040fr50r4hwlhzffyef5qwmtep5"
+}
+
+test "nprofile bech32m round-trips with relays" {
+    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaks8r50qr"
+    let (pk, relays) = nprofile_decode(s)?
+    assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    assert relays == ["wss://r.x.com", "wss://djbas.sadkb.com"]
+    assert nprofile_encode(pk, relays) == s
+}
+
+test "nevent bech32m round-trips id, relays and author" {
+    let s = "nevent1qqsdfgmj2l52vurwyvl47fhlpq6h7hdxjdh6h536836mh0m3y5jv56qpz3mhxue69uhhyetvv9ujuerpd46hxtnfduq3wamnwvaz7tmjv4kxz7fwv4uxzmtsd3jjucm0d5pzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vak8mmc8"
+    let (id, relays, author) = nevent_decode(s)?
+    assert id == "d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68"
+    assert relays == ["wss://relay.damus.io", "wss://relay.example.com"]
+    assert author == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    assert nevent_encode(id, relays, author) == s
+    // author and relays are optional and may be omitted
+    let bare = "nevent1qqsdfgmj2l52vurwyvl47fhlpq6h7hdxjdh6h536836mh0m3y5jv56qx2vzz7"
+    let (id2, relays2, author2) = nevent_decode(bare)?
+    assert id2 == "d4a37257e8a6706e233f5f26ff08357f5da6936fabd23a3c75bbbf712524ca68"
+    assert relays2 == []
+    assert author2 == ""
+    assert nevent_encode(id2, [], "") == bare
+}
+
+test "naddr bech32m round-trips identifier, pubkey, kind and relays" {
+    let s = "naddr1qqrhgetnwskkjeqpz3mhxue69uhhyetvv9ujuerpd46hxtnfdupzqwlsccluhy6xxsr6l9a9uhhxf75g85g8a709tprjcn4e42h053vaqvzqqqr4guhzwk9w"
+    let (identifier, pk, kind, relays) = naddr_decode(s)?
+    assert identifier == "test-id"
+    assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    assert kind == 30023
+    assert relays == ["wss://relay.damus.io"]
+    assert naddr_encode(identifier, pk, kind, relays) == s
+}
+
+test "naddr with an empty identifier and no relays round-trips" {
+    let s = "naddr1qqqqygpm7rrrljungc6q0tuh5hj7ue863q73qlheu4vywtzwhx42a7j9n5psgqqqqqqslv5nsl"
+    let (identifier, pk, kind, relays) = naddr_decode(s)?
+    assert identifier == ""
+    assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    assert kind == 1
+    assert relays == []
+    assert naddr_encode(identifier, pk, kind, relays) == s
+}
+
+test "unknown TLV types are ignored on decode" {
+    let s = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8wgq3skycmyqyxhwumn8ghj7u3w0qhxxmmd83t2wl"
+    let (pk, relays) = nprofile_decode(s)?
+    assert pk == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    assert relays == ["wss://r.x.com"]
+}
+
+test "published nprofile example decodes as classic bech32" {
+    let (hrp, data) = bech32_decode("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p", false)?
+    assert hrp == "nprofile"
+    assert data.len() == 72
+}
+
+test "wrong prefix and payload length are rejected" {
+    assert (try npub_decode("nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5")).is_err()
+    assert (try npub_decode("foo180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsy3lxma")).is_err()
+    assert (try npub_decode("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkw656m0yj8")).is_err()
+    assert (try npub_decode("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6g5f6fxy8")).is_err()
+}
+
+test "truncated TLV is rejected" {
+    assert (try nprofile_decode("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpz3mhxue69uhhytnc9e3k7mg36f4kw")).is_err()
+}
+
+test "legacy bech32 TLV entity is rejected by the bech32m codec" {
+    // The NIP-19 example is a classic bech32 string; nprofile_decode requires bech32m.
+    assert (try nprofile_decode("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p")).is_err()
+}
+
+test "non-hex and wrong-length hex inputs produce an empty encoding" {
+    assert npub_encode("") == ""
+    assert npub_encode("3bf0c63f") == ""
+    assert npub_encode("gbf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d") == ""
+    assert nsec_encode("67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92f") == ""
+}
